@@ -1533,7 +1533,7 @@ ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extra
     try {
       const jobState = entryJobState(e);
       await dbPut(ST_QUEUE, { id: e.dbId, kind: 'meta', seq: e.order, type: e.type, name: e.name, pps: e.pps != null ? e.pps : 'auto', segGroups: e.segGroups || null, pageFrom: e.pageFrom || 0, pageTo: e.pageTo || 0, status: e.status === 'run' ? 'wait' : e.status,
-        total: e.jobs ? e.jobs.length : (e.total || 0), jobState, logicVer: e.logicVer || 0, createdAt: e.createdAt || Date.now() });
+        total: e.jobs ? e.jobs.length : (e.total || 0), jobState, logicVer: e.logicVer || 0, createdAt: e.createdAt || Date.now(), priority: Number(e.priority) || 0 /*AI2:P1-1*/ });
     } catch (x) { console.warn('[scan] không lưu được tiến độ hàng đợi', x); }
   }
   // Ghi file gốc (nặng) 1 lần khi upload. Trả true nếu thành công.
@@ -1943,7 +1943,7 @@ ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extra
     job.status = 'run'; job.error = '';
     renderJobRow(job); updateAll();
     const dbgLog = (m, l) => logLine(`[#${job.id}] ${m}`, l);   // gắn số tờ vào log vì nhiều tờ chạy đan xen
-    const ctrl = new AbortController(); Q.aborts.add(ctrl);     // mỗi tờ 1 controller riêng; nút Dừng hủy tất cả
+    const ctrl = new AbortController(); Q.aborts.add(ctrl); job._ctrl = ctrl; /*AI2:P1-4*/
     let releaseHash = null;
     let rec = null;
     try {
@@ -2039,6 +2039,11 @@ ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extra
       const tt = res.extracted.tinhTrang.map(t => TINH_TRANG_LABEL[t] || t).join(' / ');
       dbgLog(`  ✔ ${platesText(job) || '(không đọc được biển số)'} — ${tt || '—'}` + (match ? ` — ${match.filter(m => m.found).length}/${match.length} biển khớp DS` : ' — chưa tải DS xe'), 'ok');
     } catch (e) {
+      if (job.entry && job.entry.removed) {   /*AI2:P1-5*/ // file đã bị xoá khỏi hàng đợi: huỷ êm, bỏ bản ghi dở, KHÔNG tạm dừng hàng đợi
+        if (rec) { try { await dbDelete(ST_SCANS, rec.id); } catch (x) { /* bỏ qua */ } }
+        job.status = 'error'; job.error = 'Đã xoá file khỏi hàng đợi';
+        return;
+      }
       const kind = e && e.kind;
       if (rec) { rec.status = (kind === 'quota' || kind === 'nokey' || kind === 'nomodel' || kind === 'cancelled') ? 'pending' : 'error'; rec.error = e.message; try { await dbPut(ST_SCANS, rec); } catch (x) { /* bỏ qua */ } }
       if (kind === 'quota' || kind === 'nokey' || kind === 'nomodel' || kind === 'cancelled') {
@@ -2089,25 +2094,37 @@ ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extra
     const ok = (await listKeys()).filter(k => k.enabled && k.status !== 'invalid' && (k.cooldownUntil || 0) <= now && !keyQuotaBlockedSec(k, now)).length;
     return Math.max(1, Math.min(st.maxConcurrency, ok + 1));
   }
+  /*AI2:P1-6*/ // Ưu tiên theo FILE (entry.priority, mặc định 0; lớn hơn = chạy trước; bằng nhau = theo thứ tự thêm). Đổi ưu tiên giữa chừng chỉ có tác dụng từ tờ kế tiếp.
+  const entryPrio = (e) => Number(e && e.priority) || 0;
+  const entryRunnable = (e) => !e.removed && !(Q.finished && Q.finished.has(e)) && e.status !== 'done' && e.status !== 'error' && !(e.status === 'partial' && !e.jobs);
+  function pickNextEntry() {
+    let best = null;
+    for (const e of Q.entries) if (entryRunnable(e) && (!best || entryPrio(e) > entryPrio(best))) best = e;
+    return best;
+  }
+  const higherPriorityWaiting = (cur) => Q.entries.some(e => e !== cur && entryRunnable(e) && entryPrio(e) > entryPrio(cur));
   async function runQueueInner() {
     if (Q.running) return;
-    Q.running = true; Q.paused = false; updateAll();
+    Q.running = true; Q.paused = false; Q.finished = new Set(); updateAll();
     const dsIdx = buildDsIndex();
     if (!dsIdx.size) dbgLog('⚠️ Chưa tải danh sách xe từ Google Sheet — chỉ OCR, chưa đối sánh được.', 'warn');
     try {
-      for (const entry of Q.entries) {
+      for (;;) {   /*AI2:P1-7*/ // mỗi vòng chọn lại file theo ưu tiên (entry 'done'/'error'/'partial' chưa mở đã bị loại trong entryRunnable)
         if (Q.paused) break;
-        if (entry.status === 'done') continue;
-        if (entry.status === 'partial' && !entry.jobs) continue;   // đã xong từ lần trước (chỉ còn tờ lỗi) -> chờ người dùng bấm «Thử lại tờ lỗi»
+        const entry = pickNextEntry();
+        if (!entry) break;
         if (entry.persisting) await entry.persisting;   // đợi lưu file xong (tránh dọn nhầm / ghi chồng)
+        if (entry.removed) continue;
         entry.status = 'run'; renderEntryRow(entry);
         try {
           if (!entry.jobs) await expandEntry(entry);
         } catch (e) {
+          if (entry.removed) continue;
           entry.status = 'error'; entry.error = e.message; renderEntryRow(entry);
           dbgLog(`Không mở được "${entry.name}": ${e.message}`, 'error');
-          continue; // file hỏng -> sang file kế
+          continue; // file hỏng -> sang file kế (entryRunnable loại entry 'error')
         }
+        if (entry.removed) { if (entry.doc) { try { entry.doc.destroy(); } catch (x) { /* bỏ qua */ } entry.doc = null; } continue; }
         // CHẠY SONG SONG có kiểm soát: N «worker» cùng lấy tờ kế tiếp của file này. Số request thật sự tới Gemini vẫn bị
         // geminiGenerate chặn lại (mỗi key tối đa perKeyParallel request, nghỉ keyMinGapMs giữa 2 request, giãn cách globalStaggerMs),
         // nên tăng N không làm tăng tốc độ bắn request quá mức — chỉ giúp mọi key luôn có việc để làm.
@@ -2117,7 +2134,7 @@ ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extra
         if (conc > 1) dbgLog(`⚡ Chạy song song ${conc} tờ cùng lúc (xoay key, có giới hạn tốc độ).`, 'ok');
         let cursor = 0;
         const worker = async () => {
-          while (!Q.paused) {
+          while (!Q.paused && !entry.removed && !higherPriorityWaiting(entry)) {   /*AI2:P1-8*/ // file khác được ưu tiên cao hơn → không lấy tờ mới (tờ đang chạy vẫn xong)
             let job = null;
             while (cursor < entry.jobs.length) { const j = entry.jobs[cursor++]; if (j.status === 'wait') { job = j; break; } }
             if (!job) return;
@@ -2126,7 +2143,12 @@ ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extra
           }
         };
         await Promise.all(Array.from({ length: conc }, (_, i) => (async () => { if (i) await sleep(i * 400); await worker(); })()));   // khởi động so le
+        if (entry.removed) { if (entry.doc) { try { entry.doc.destroy(); } catch (x) { /* bỏ qua */ } entry.doc = null; } continue; }   /*AI2:P1-9*/
         const pending = entry.jobs.some(j => j.status === 'wait' || j.status === 'run');
+        if (pending && !Q.paused && entry.jobs.some(j => j.status === 'wait')) {   // bị file ưu tiên cao hơn chen vào: trả file này về hàng chờ, còn tờ nào chạy tiếp sau
+          entry.status = 'wait'; renderEntryRow(entry); await saveEntryMeta(entry); continue;
+        }
+        if (!Q.paused) Q.finished.add(entry);   // mỗi file chỉ xử lý 1 lượt trong 1 lần chạy (tránh lặp vô hạn)
         if (!pending) {
           entry.status = entry.jobs.some(j => j.status === 'error') ? 'partial' : 'done';
           // Giải phóng PDF khỏi RAM ngay khi xong file
@@ -2144,6 +2166,136 @@ ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extra
       // Xong hẳn -> báo để mở bước SO SÁNH & XÁC NHẬN (chưa ghi gì lên Sheet cho đến khi người dùng bấm Áp dụng)
       if (!Q.paused && !left) emit('queueFinished', { jobs: allJobs().length });
     }
+  }
+
+  /* ---- QUẢN LÝ FILE TRONG HÀNG ĐỢI: xoá / ưu tiên (đơn lẻ + hàng loạt) ---- */
+  /*AI2:P1-13*/
+  const getStore = () => (typeof ScanStore !== 'undefined' ? ScanStore : window.ScanStore) || null;
+  const getReview = () => (typeof ScanReview !== 'undefined' ? ScanReview : window.ScanReview) || null;
+
+  // Các phiếu ĐÃ QUÉT XONG từ chính file này (không gồm tờ «trùng» trỏ về phiếu của file khác, không gồm phiếu cũ được ghép vào)
+  async function entryScanIds(e) {
+    const ids = [];
+    const src = e.jobs ? e.jobs.filter(j => j.status === 'done' && j.scanId).map(j => j.scanId)
+      : (e.savedState || []).filter(s => s && s.s === 'done' && s.scanId).map(s => s.scanId);
+    for (const id of src) {
+      try {
+        const r = await dbGet(ST_SCANS, id);
+        if (r && r.source === 'batch' && r.fileName === e.name && (r.timestamp || 0) >= (e.createdAt || 0) - 2000 && !ids.includes(id)) ids.push(id);
+      } catch (x) { /* bỏ qua */ }
+    }
+    return ids;
+  }
+
+  // Hộp thoại 2 lựa chọn rõ ràng. Trả 'queue' | 'scans' | null (huỷ)
+  function askRemoveMode(list, nScans, running) {
+    return new Promise(res => {
+      const ov = document.createElement('div');
+      ov.style.cssText = 'position:fixed;inset:0;z-index:100000;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px';
+      const names = list.slice(0, 6).map(e => '• ' + escapeHtml(e.name)).join('<br>') + (list.length > 6 ? `<br>… và ${list.length - 6} file nữa` : '');
+      ov.innerHTML = `<div style="background:#fff;color:#111;max-width:540px;width:100%;border-radius:10px;padding:16px;box-shadow:0 8px 30px rgba(0,0,0,.35);font-size:14px;line-height:1.5">
+        <div style="font-weight:700;margin-bottom:6px">🗑 Xoá ${list.length} file khỏi hàng đợi quét?</div>
+        <div style="margin-bottom:8px">${names}</div>
+        ${running ? '<div style="margin-bottom:8px">⏳ Có tờ đang xử lý — sẽ được huỷ an toàn (không để tờ treo).</div>' : ''}
+        <div style="margin-bottom:10px">Đã có <b>${nScans}</b> phiếu quét xong từ ${list.length > 1 ? 'các file này' : 'file này'}. Dữ liệu xe đã ghi lên Google Sheet sẽ <b>không</b> bị đụng tới.</div>
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <button type="button" data-m="queue" class="btn btn-secondary">(a) Chỉ xoá khỏi hàng đợi — GIỮ ${nScans} phiếu đã quét</button>
+          ${nScans ? `<button type="button" data-m="scans" class="btn btn-secondary" style="border-color:#c0392b;color:#c0392b">(b) Xoá luôn ${nScans} phiếu đã quét từ ${list.length > 1 ? 'các file này' : 'file này'}</button>` : ''}
+          <button type="button" data-m="" class="btn btn-ghost">Huỷ</button>
+        </div></div>`;
+      ov.addEventListener('click', (ev) => {
+        const b = ev.target.closest('button[data-m]');
+        if (!b && ev.target !== ov) return;
+        ov.remove(); res(b ? (b.dataset.m || null) : null);
+      });
+      document.body.appendChild(ov);
+    });
+  }
+
+  async function removeEntries(list) {
+    list = (list || []).filter(e => e && !e.removed);
+    if (!list.length) return;
+    let n0 = 0;
+    for (const e of list) n0 += (await entryScanIds(e)).length;
+    const running = list.some(e => e.jobs && e.jobs.some(j => j.status === 'run'));
+    const mode = await askRemoveMode(list, n0, running);
+    if (!mode) return;
+    if (mode === 'scans' && !confirm(`XÁC NHẬN: xoá vĩnh viễn ${n0} phiếu đã quét (ảnh + mục so sánh, cả bản Drive nếu có)?\nKhông thể hoàn lại. Dữ liệu xe trên Google Sheet vẫn giữ nguyên.`)) return;
+    let delOk = 0, delFail = 0, failMsg = '';
+    for (const e of list) {
+      e.removed = true;   // báo cho worker/runQueueInner bỏ qua file này ngay
+      for (const j of (e.jobs || [])) if (j.status === 'run' && j._ctrl) { try { j._ctrl.abort('user'); } catch (x) { /* bỏ qua */ } }
+      const t0 = Date.now();
+      while (e.jobs && e.jobs.some(j => j.status === 'run') && Date.now() - t0 < 60000) await sleep(150);   // chờ tờ đang chạy huỷ xong
+      const ids = mode === 'scans' ? await entryScanIds(e) : [];
+      if (e.doc) { try { e.doc.destroy(); } catch (x) { /* bỏ qua */ } e.doc = null; }
+      if (e.persisting) { try { await e.persisting; } catch (x) { /* bỏ qua */ } }
+      await deleteEntryRecords(e); e.dbId = null;   // bản ghi hàng đợi + file gốc trong IndexedDB
+      for (const j of (e.jobs || [])) { const r = document.getElementById('scan-job-' + j.id); if (r) r.remove(); }
+      if (e.rowEl) e.rowEl.remove();
+      Q.entries = Q.entries.filter(x => x !== e);
+      if (Q.finished) Q.finished.delete(e);
+      const SS = getStore(), SR = getReview();
+      for (const id of ids) {
+        try {
+          if (SS && SS.removeScan) await SS.removeScan(id);
+          else if (SR && SR.purgeScanLocal) await SR.purgeScanLocal(id);
+          else throw new Error('Thiếu ScanStore.removeScan / ScanReview.purgeScanLocal');
+          delOk++;
+        } catch (x) { delFail++; failMsg = (x && x.message) || String(x); }
+      }
+      dbgLog(`🗑 Đã xoá file "${e.name}" khỏi hàng đợi` + (mode === 'scans' ? ` (xoá ${ids.length} phiếu đã quét)` : ' (giữ các phiếu đã quét)'), 'warn');
+    }
+    updateAll(); refreshScanCount();
+    toast(mode === 'scans' ? `Đã xoá ${list.length} file + ${delOk} phiếu` + (delFail ? `; ${delFail} phiếu xoá lỗi: ${failMsg}` : '') + '.' : `Đã xoá ${list.length} file khỏi hàng đợi (giữ các phiếu đã quét).`, !!delFail);
+  }
+
+  // dir = +1 ưu tiên (lên đầu) · -1 hạ (xuống cuối). Lưu bền qua saveEntryMeta; chỉ ảnh hưởng tờ kế tiếp.
+  async function setPriority(list, dir) {
+    list = (list || []).filter(e => e && !e.removed);
+    if (!list.length) return;
+    const others = Q.entries.filter(x => !x.removed && !list.includes(x));
+    const base = others.length ? others.map(entryPrio) : [0];
+    for (const e of list) e.priority = dir > 0 ? Math.max(entryPrio(e), Math.max(...base) + 1) : Math.min(entryPrio(e), Math.min(...base) - 1);
+    for (const e of list) { renderEntryRow(e); if (e.dbId) await saveEntryMeta(e); }
+    reorderQueueRows(); updateAll();
+    if (Q.running) dbgLog('Đổi ưu tiên: áp dụng từ tờ kế tiếp (tờ đang gọi Gemini vẫn chạy xong).', 'ok');
+  }
+
+  function reorderQueueRows() {
+    const body = $('#scanQueueBody'); if (!body) return;
+    const sorted = Q.entries.map((e, i) => ({ e, i })).sort((a, b) => entryPrio(b.e) - entryPrio(a.e) || a.i - b.i).map(x => x.e);
+    for (const e of sorted) {
+      const rows = [e.rowEl, ...(e.jobs || []).map(j => document.getElementById('scan-job-' + j.id))].filter(Boolean);
+      rows.forEach(r => body.appendChild(r));
+    }
+  }
+
+  function bindQueueManage() {
+    const body = $('#scanQueueBody'); if (!body || body.dataset.qManage) return;
+    body.dataset.qManage = '1';
+    if (!$('#scanQueueTools')) {
+      const bar = document.createElement('div'); bar.id = 'scanQueueTools'; bar.className = 'hint'; bar.style.cssText = 'margin:6px 0;display:flex;flex-wrap:wrap;gap:6px;align-items:center';
+      bar.innerHTML = `<label><input type="checkbox" id="scanQSelAll"> Chọn tất cả file</label>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnScanQDel">🗑 Xoá file đã chọn</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnScanQUp">⬆ Ưu tiên chạy trước</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnScanQDown">⬇ Hạ ưu tiên</button>`;
+      (body.closest('table') || body).insertAdjacentElement('beforebegin', bar);
+    }
+    const sel = () => Q.entries.filter(e => e.sel && !e.removed);
+    const find = (el) => Q.entries.find(x => x.id === parseInt(el.dataset.eid, 10));
+    body.addEventListener('click', (ev) => {
+      const b = ev.target.closest('[data-q-act]'); if (!b) return;
+      ev.stopPropagation();
+      const e = find(b); if (!e) return;
+      const act = b.dataset.qAct;
+      if (act === 'del') removeEntries([e]); else setPriority([e], act === 'up' ? 1 : -1);
+    });
+    body.addEventListener('change', (ev) => { const c = ev.target.closest('[data-q-sel]'); if (!c) return; const e = find(c); if (e) e.sel = c.checked; });
+    $('#scanQSelAll').addEventListener('change', (ev) => { Q.entries.forEach(e => { e.sel = ev.target.checked; renderEntryRow(e); }); });
+    $('#btnScanQDel').addEventListener('click', () => { const l = sel(); if (!l.length) { toast('Chưa chọn file nào.', true); return; } removeEntries(l); });
+    $('#btnScanQUp').addEventListener('click', () => { const l = sel(); if (!l.length) { toast('Chưa chọn file nào.', true); return; } setPriority(l, 1); });
+    $('#btnScanQDown').addEventListener('click', () => { const l = sel(); if (!l.length) { toast('Chưa chọn file nào.', true); return; } setPriority(l, -1); });
   }
 
   /* ---- Thêm file vào hàng đợi ---- */
@@ -2164,7 +2316,7 @@ ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extra
     if (pdfs.length && pageFrom && pageTo && pageFrom > pageTo) { toast(`Khoảng trang không hợp lệ: từ trang ${pageFrom} lớn hơn đến trang ${pageTo}.`, true); return; }
     if (bad.length) toast(`Bỏ qua ${bad.length} file không hỗ trợ: ${bad.slice(0, 3).map(f => f.name).join(', ')}`, true);
     const mk = (type, name, fs) => {
-      const e = { id: ++Q.seq, dbId: uid(), order: Date.now() + Q.seq / 1000, createdAt: Date.now(), type, name, files: fs, status: 'wait', jobs: null, doc: null, error: '', pps: ppsNow, savedState: null };
+      const e = { id: ++Q.seq, dbId: uid(), order: Date.now() + Q.seq / 1000, createdAt: Date.now(), type, name, files: fs, status: 'wait', jobs: null, doc: null, error: '', pps: ppsNow, savedState: null, priority: 0 /*AI2:P1-3*/ };
       if (type === 'pdf') { e.pageFrom = pageFrom; e.pageTo = pageTo; }
       Q.entries.push(e);
       renderEntryRow(e);
@@ -2195,6 +2347,7 @@ ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extra
     return tr;
   }
   function renderEntryRow(e) {
+    if (e.removed) return;   /*AI2:P1-11*/
     const tr = ensureRow('scan-entry-' + e.id, e, true);
     const n = e.jobs ? e.jobs.length : (e.total || null);
     // Entry khôi phục chưa mở lại: hiện số tờ đã xong từ lần trước (đọc từ trạng thái đã lưu)
@@ -2203,9 +2356,12 @@ ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extra
     const st = { wait: 'Chờ xử lý' + (doneSaved ? ` (đã xong ${doneSaved} tờ từ lần trước — sẽ chạy tiếp)` : (e.restored ? ' (khôi phục từ lần trước)' : '')), run: '⏳ Đang mở/xử lý', done: '✅ Hoàn tất', partial: '⚠️ Xong (có tờ lỗi' + (errSaved ? ': ' + errSaved : '') + (doneSaved ? ', ' + doneSaved + ' tờ đã xong' : '') + ') — bấm «Thử lại tờ lỗi»', error: '❌ Không mở được' }[e.status] || e.status;
     const rng = (e.type === 'pdf' && (e.pageFrom || e.pageTo)) ? ` · trang ${e.pageFrom || 1}–${e.pageTo || 'cuối'}` : '';
     const fcs = (e.pps && e.pps !== 2) ? ` · ${e.pps} mặt/phiếu` : '';
-    tr.innerHTML = `<td colspan="6">${e.type === 'pdf' ? '📄' : '🖼️'} <b>${escapeHtml(e.name)}</b>${rng}${fcs}${n != null ? ` · ${n} tờ` : ''} — ${st}${e.error ? ' · ' + escapeHtml(e.error) : ''}</td>`;
+    const pr = entryPrio(e), prTxt = pr > 0 ? ' · <b class="scan-prio-hi">⭐ ưu tiên' + (pr > 1 ? ' ' + pr : '') + '</b>' : (pr < 0 ? ' · <span class="scan-prio-lo">↓ thấp</span>' : '');   /*AI2:P1-10*/
+    const acts = `<span class="scan-q-acts" style="float:right;white-space:nowrap"><button type="button" class="btn btn-ghost btn-sm" data-q-act="up" data-eid="${e.id}" title="Ưu tiên chạy trước">⬆ Ưu tiên chạy trước</button> <button type="button" class="btn btn-ghost btn-sm" data-q-act="down" data-eid="${e.id}" title="Hạ ưu tiên">⬇ Hạ ưu tiên</button> <button type="button" class="btn btn-ghost btn-sm" data-q-act="del" data-eid="${e.id}" title="Xoá file này khỏi hàng đợi">🗑 Xoá file này</button></span>`;
+    tr.innerHTML = `<td colspan="6"><input type="checkbox" data-q-sel data-eid="${e.id}" ${e.sel ? 'checked' : ''} title="Chọn để xoá / ưu tiên hàng loạt"> ${acts}${e.type === 'pdf' ? '📄' : '🖼️'} <b>${escapeHtml(e.name)}</b>${rng}${fcs}${prTxt}${n != null ? ` · ${n} tờ` : ''} — ${st}${e.error ? ' · ' + escapeHtml(e.error) : ''}</td>`;
   }
   function renderJobRow(job) {
+    if (job.entry && job.entry.removed) return;   /*AI2:P1-12*/
     const tr = ensureRow('scan-job-' + job.id, job.entry, false);
     tr.className = 'scan-row-' + job.status;
     const x = job.extracted;
@@ -2338,6 +2494,7 @@ ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extra
       for (const r of all) if (r.isTest) await dbDelete(ST_SCANS, r.id);
       toast('Đã xóa dữ liệu thử.'); refreshScanCount();
     });
+    bindQueueManage();   /*AI2:P1-14*/
     // Cảnh báo khi đang chạy mà đóng tab
     window.addEventListener('beforeunload', (e) => { if (Q.running) { e.preventDefault(); e.returnValue = ''; } });
   }
@@ -2362,7 +2519,7 @@ ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extra
       const files = filesBy.get(m.id + ':files'); if (!files || !files.length) continue;
       const st = m.jobState || [], left = m.total ? st.filter(s => s.s === 'wait' || !s.s).length + Math.max(0, m.total - st.length) : -1;   // -1: chưa mở file, chưa biết số tờ
       const e = { id: ++Q.seq, dbId: m.id, order: m.seq, createdAt: m.createdAt, type: m.type, name: m.name, files, jobs: null, doc: null, error: '', pps: m.pps || 0, segGroups: m.segGroups || null, pageFrom: m.pageFrom || 0, pageTo: m.pageTo || 0,
-        savedState: st, total: m.total || 0, status: (m.status === 'error' || m.status === 'partial') ? m.status : 'wait', restored: true };
+        savedState: st, total: m.total || 0, priority: Number(m.priority) || 0 /*AI2:P1-2*/, status: (m.status === 'error' || m.status === 'partial') ? m.status : 'wait', restored: true };
       Q.entries.push(e); renderEntryRow(e); nEntries++; nLeft += left < 0 ? 1 : left;
     }
     if (nEntries) { dbgLog(`♻️ Khôi phục hàng đợi quét từ lần trước: ${nEntries} file${nLeft ? ', còn việc dang dở' : ''}.`, 'ok'); updateAll(); }

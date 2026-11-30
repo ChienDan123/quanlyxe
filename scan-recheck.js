@@ -52,6 +52,376 @@
   const ORPHAN_PLATE_MIN_READS = 2;             // phải đọc nhất quán ≥ 2 lần độc lập
   // Kiểm dạng biển VN (đơn giản): có cả chữ + số, dài 6–10 ký tự sau khi chuẩn hoá
   function _isVnPlate(p) { return !!p && /[A-Z]/.test(p) && /\d/.test(p) && p.length >= 6 && p.length <= 10; }
+    /*AI2:P2-1*/ // ====== BỘ SO SÁNH DUY NHẤT CÓ THAM CHIẾU SHEET (tên / CCCD / SĐT / biển / số khung-máy / chữ chung) ======
+    // Dùng chung cho kiểm lại AI (aiApplyCertain), hoàn tác lần n (đợt P3) và hiển thị: KHÔNG nơi nào tự định nghĩa «gần đúng» riêng.
+    // Muốn nới/siết độ «gần đúng» chỉ sửa AI_CMP_CFG dưới đây.
+    const AI_CMP_CFG = {
+      NAME_NEAR_MAX_DIST: 2,      // tên: khoảng cách chỉnh sửa (có trọng số) tối đa để coi là GẦN ĐÚNG → giữ Sheet
+      NAME_MIN_LEN: 6,            // tên ngắn hơn (sau khi bỏ khoảng trắng) thì không xét «gần đúng»
+      CONFUSE_COST: 0.5,          // phí thay 1 cặp ký tự dễ nhầm khi viết tay (n↔m, a↔o, u↔v, 0↔o, 8↔b…)
+      PLATE_NEAR_MAX_DIST: 1,     // biển số: lệch tối đa (có trọng số) để coi là cùng biển
+      NUMBER_NEAR_MAX_DIST: 2,    // số khung / số máy: lệch tối đa
+      NUMBER_MIN_LEN: 6,          // số khung / số máy ngắn hơn thì không xét «gần đúng»
+      GENERIC_NEAR_RATIO: 0.12,   // địa chỉ / chữ chung: lệch ≤ 12% độ dài thì coi khớp
+    };
+    const AiCmp = (function () {
+      const C = AI_CMP_CFG;
+      const G = (typeof window !== 'undefined') ? window : {};
+      const digits = (s) => String(s == null ? '' : s).replace(/\D/g, '');
+      const stripVi = (s) => String(s == null ? '' : s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd').replace(/Đ/g, 'D');
+      const CONF = new Set(['nm', 'mn', 'ao', 'oa', 'ou', 'uo', 'uv', 'vu', 'il', 'li', 'hb', 'bh', 'ce', 'ec', 'rn', 'nr', 'gq', 'qg',
+        '0o', 'o0', '8b', 'b8', '1i', 'i1', '5s', 's5', '2z', 'z2', '6g', 'g6']);
+      // Levenshtein có trọng số: cặp ký tự dễ nhầm khi viết tay chỉ tính CONFUSE_COST
+      function wlev(a, b) {
+        a = String(a || ''); b = String(b || '');
+        const m = a.length, n = b.length;
+        if (!m) return n; if (!n) return m;
+        let prev = new Array(n + 1), cur = new Array(n + 1);
+        for (let j = 0; j <= n; j++) prev[j] = j;
+        for (let i = 1; i <= m; i++) {
+          cur[0] = i;
+          for (let j = 1; j <= n; j++) {
+            const x = a[i - 1], y = b[j - 1];
+            const sub = x === y ? 0 : (CONF.has(x + y) ? C.CONFUSE_COST : 1);
+            cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + sub);
+          }
+          const t = prev; prev = cur; cur = t;
+        }
+        return prev[n];
+      }
+
+      /* ---- TÊN: «(chết)» là CỜ riêng; bỏ hậu tố năm sinh; so không phân biệt dấu/hoa-thường/khoảng trắng ---- */
+      const DEAD_G = /(^|[^\p{L}])\(?\s*(?:(?:đã|da)\s+)?ch[eêéèẻẽẹếềểễệ]t(?![\p{L}])\s*\)?/giu;
+      const DEAD_T = /(^|[^\p{L}])\(?\s*(?:(?:đã|da)\s+)?ch[eêéèẻẽẹếềểễệ]t(?![\p{L}])\s*\)?/iu;
+      function nameParse(raw) {
+        let s = String(raw == null ? '' : raw).normalize('NFC');
+        const dead = DEAD_T.test(s);
+        s = s.replace(DEAD_G, '$1 ');
+        if (typeof G.stripNameSuffix === 'function') { try { s = G.stripNameSuffix(s); } catch (_) { /* dùng bản dưới */ } }
+        s = s.replace(/\b(?:sn|n[aă]m sinh)\b[\s:.\-]*\d{0,4}.*$/iu, '');
+        s = s.replace(/[\s\-–—,;:]*\(?\b\d{4}\)?\s*$/u, '');
+        const clean = s.replace(/\s+/g, ' ').replace(/^[\s\-–—,;:()]+|[\s\-–—,;:()]+$/g, '');
+        const core = clean.replace(/[^\p{L}\s]/gu, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+        return { clean, core, words: core ? core.split(' ') : [], flat: stripVi(core).replace(/\s+/g, ''), dead };
+      }
+      function cmpName(img, sheet) {
+        const a = nameParse(img), b = nameParse(sheet);
+        const out = { kind: 'name', deadImg: a.dead, deadSheet: b.dead, imgClean: a.clean, sheetClean: b.clean, dist: 0 };
+        if (!a.core) return Object.assign(out, { level: 'empty' });
+        if (!b.core) return Object.assign(out, { level: 'fill' });
+        if (a.core === b.core) return Object.assign(out, { level: 'equal' });
+        if (a.flat === b.flat) return Object.assign(out, { level: 'accent' });
+        const d = wlev(a.flat, b.flat); out.dist = d;
+        if (d <= C.NAME_NEAR_MAX_DIST && Math.min(a.flat.length, b.flat.length) >= C.NAME_MIN_LEN && Math.abs(a.words.length - b.words.length) <= 1) return Object.assign(out, { level: 'near' });
+        return Object.assign(out, { level: 'diff' });
+      }
+
+      /* ---- CCCD/MST: 12 số > 9 số đầu 205/206 > số khác; 11 số = 12 số mất số 0 đầu; thiếu số → bỏ qua; không hạ cấp ---- */
+      const tierOf = (v) => {
+        if (typeof G.cccdTier === 'function') return G.cccdTier(v);
+        const d = digits(v); if (!d) return 0;
+        if (d.length === 12 || d.length === 11) return 1;
+        if (/^20[56]\d{6}$/.test(d)) return 2;
+        return 3;
+      };
+      const sameLZ = (a, b) => {
+        if (typeof G.cccdSameLZ === 'function') return G.cccdSameLZ(a, b);
+        const p = (d) => d.length === 11 ? '0' + d : d; return !!a && !!b && p(a) === p(b);
+      };
+      function cmpCccd(img, sheet) {
+        const a = digits(img), b = digits(sheet);
+        const out = { kind: 'cccd', imgNum: a, sheetNum: b };
+        if (!a) return Object.assign(out, { level: 'empty' });
+        if (a.length === 11) return Object.assign(out, (b && sameLZ(a, b)) ? { level: 'same' } : { level: 'skip', why: 'số trên phiếu chỉ có 11 chữ số — thiếu số, bỏ qua' });
+        if (a.length !== 12 && a.length !== 9) return Object.assign(out, { level: 'skip', why: 'số trên phiếu có ' + a.length + ' chữ số (thiếu/thừa) — bỏ qua' });
+        if (!b) return Object.assign(out, { level: 'fill', value: a });
+        if (sameLZ(a, b)) return Object.assign(out, { level: 'same' });
+        const ta = tierOf(a), tb = /^\d+$/.test(String(sheet).replace(/[\s.'`]/g, '')) ? tierOf(b) : 0;
+        const isMst = b.length === 10 || b.length === 13;
+        if (tb > 0 && tb < ta) return Object.assign(out, { level: 'keep', why: 'Sheet có số loại tốt hơn — không hạ cấp' });
+        if (tb > 0 && ta < tb && !isMst) return Object.assign(out, { level: 'upgrade', value: a });
+        return Object.assign(out, { level: 'diff' });
+      }
+
+      /* ---- SĐT: viết tay có dấu chấm/cách/xuống dòng; nhiều số trong 1 ô; thiếu số → bỏ qua; chỉ THÊM, không xoá ---- */
+      const okPhone = (d) => /^0\d{9,10}$/.test(d);
+      const normPh = (d) => (d.startsWith('84') && d.length >= 11) ? '0' + d.slice(2) : d;
+      function splitDigits(d) {
+        if (okPhone(d)) return [d];
+        for (const n of [10, 11]) {
+          if (d.length > n && okPhone(d.slice(0, n))) { const r = splitDigits(d.slice(n)); if (r) return [d.slice(0, n)].concat(r); }
+        }
+        return null;
+      }
+      function phoneParse(raw, lenient) {
+        const nums = [], bad = [];
+        String(raw == null ? '' : raw).split(/[,;|\/]+/).forEach((tok) => {
+          const lines = tok.split(/\n+/).map((x) => normPh(digits(x))).filter(Boolean);
+          if (!lines.length) return;
+          const fix = (d) => (lenient && d.length === 9 && d[0] !== '0') ? '0' + d : d;
+          const ln = lines.map(fix);
+          if (ln.length > 1 && ln.every(okPhone)) { ln.forEach((n) => nums.push(n)); return; }
+          const d = fix(normPh(lines.join('')));
+          const parts = splitDigits(d);
+          if (parts) parts.forEach((n) => nums.push(n)); else bad.push(d);
+        });
+        return { nums: nums.filter((n, i) => nums.indexOf(n) === i), bad };
+      }
+      function cmpPhone(img, sheet) {
+        const a = phoneParse(img, false), b = phoneParse(sheet, true);
+        const out = { kind: 'phone', imgNums: a.nums, sheetNums: b.nums, imgBad: a.bad };
+        if (!a.nums.length) return Object.assign(out, a.bad.length ? { level: 'skip', why: 'số điện thoại thiếu chữ số — bỏ qua' } : { level: 'empty' });
+        const fresh = a.nums.filter((n) => !b.nums.includes(n));
+        if (!fresh.length) return Object.assign(out, { level: 'same' });
+        const nearOne = (n) => b.nums.some((m) => m.length === n.length && wlev(n, m) <= 1);
+        if (fresh.every(nearOne)) return Object.assign(out, { level: 'near', why: 'lệch 1 chữ số so với số trên Sheet — coi là đọc nhầm, giữ Sheet' });
+        if (fresh.length > 1) return Object.assign(out, { level: 'multi', why: 'phiếu có nhiều số mới — cần người xem' });
+        return Object.assign(out, { level: b.nums.length ? 'add' : 'fill', value: fresh[0] });
+      }
+
+      /* ---- BIỂN SỐ ---- */
+      const plateKey = (s) => String(s == null ? '' : s).toUpperCase().replace(/[^A-Z0-9]/g, '');
+      function cmpPlate(img, sheet) {
+        const a = plateKey(img), b = plateKey(sheet);
+        const out = { kind: 'plate' };
+        if (!a) return Object.assign(out, { level: 'empty' });
+        if (!b) return Object.assign(out, { level: 'fill' });
+        if (a === b) return Object.assign(out, { level: 'equal' });
+        if (wlev(a.toLowerCase(), b.toLowerCase()) <= C.PLATE_NEAR_MAX_DIST) return Object.assign(out, { level: 'near' });
+        return Object.assign(out, { level: 'diff' });
+      }
+
+      /* ---- Số khung / số máy ---- */
+      const idKey = (s) => stripVi(s).toUpperCase().replace(/[^A-Z0-9]/g, '');
+      function cmpNumberId(img, sheet) {
+        const a = idKey(img), b = idKey(sheet);
+        const out = { kind: 'number' };
+        if (!a) return Object.assign(out, { level: 'empty' });
+        if (!b) return Object.assign(out, { level: 'fill' });
+        if (a === b) return Object.assign(out, { level: 'equal' });
+        if (Math.min(a.length, b.length) >= C.NUMBER_MIN_LEN && wlev(a.toLowerCase(), b.toLowerCase()) <= C.NUMBER_NEAR_MAX_DIST) return Object.assign(out, { level: 'near' });
+        return Object.assign(out, { level: 'diff' });
+      }
+
+      /* ---- Chữ chung (địa chỉ, loại xe, tình trạng…): viết tắt, thứ tự, thiếu/dư dấu → khớp ---- */
+      const ABBR = { 'p.': 'phuong', 'x.': 'xa', 'tp.': 'thanh pho', 'tp': 'thanh pho', 'q.': 'quan', 'h.': 'huyen', 'tt.': 'thi tran', 'tt': 'thi tran', 'kp': 'khu pho', 'kp.': 'khu pho', 't.': 'tinh', 'tdp': 'to dan pho' };
+      function genTokens(s) {
+        let t = stripVi(s).toLowerCase().replace(/\b(p|x|q|h|t|tt|tp|kp)\.(?=\S)/g, '$1. ').replace(/[,;()]/g, ' ').replace(/\s+/g, ' ').trim();
+        const out = [];
+        t.split(' ').filter(Boolean).forEach((w) => { const m = ABBR[w]; (m ? m : w.replace(/[.\-_\/]/g, ' ')).split(' ').filter(Boolean).forEach((x) => out.push(x)); });
+        return out;
+      }
+      function cmpText(img, sheet) {
+        const ta = genTokens(img), tb = genTokens(sheet);
+        const out = { kind: 'text' };
+        if (!ta.length) return Object.assign(out, { level: 'empty' });
+        if (!tb.length) return Object.assign(out, { level: 'fill' });
+        const fa = ta.join(''), fb = tb.join('');
+        if (fa === fb || ta.slice().sort().join(' ') === tb.slice().sort().join(' ')) return Object.assign(out, { level: 'equal' });
+        const [s, l] = ta.length <= tb.length ? [ta, tb] : [tb, ta];
+        if (s.length >= 3 && s.every((w) => l.includes(w))) return Object.assign(out, { level: 'near' });
+        const d = wlev(fa, fb);
+        if (Math.min(fa.length, fb.length) >= 8 && d / Math.max(fa.length, fb.length) <= C.GENERIC_NEAR_RATIO) return Object.assign(out, { level: 'near' });
+        return Object.assign(out, { level: 'diff' });
+      }
+
+      function classOf(key) {
+        const k = String(key || '');
+        if (/bien.?so/i.test(k)) return 'plate';
+        if (/cccd|mst|dinh.?danh/i.test(k)) return 'cccd';
+        if (/dien.?thoai|sdt|phone|^tel/i.test(k)) return 'phone';
+        if (/chu.?xe|chu.?phuong|nguoi.?(su.?dung|mua)|ho.?ten/i.test(k)) return 'name';
+        if (/ghi.?chu|ket.?qua/i.test(k)) return 'note';
+        if (/so.?khung|so.?may/i.test(k)) return 'number';
+        return 'text';
+      }
+
+      // Hàm quyết định DUY NHẤT: trả { cls, level, mode, value, why, deadImg }
+      //  mode: 'sheet' = GIỮ Sheet · 'edit' = ghi giá trị value · 'uncertain' = nghi vấn · 'skip' = bỏ qua trường · null = để logic cũ quyết
+      function decide(key, imgVal, sheetVal) {
+        const cls = classOf(key);
+        const img = String(imgVal == null ? '' : imgVal).trim(), sh = String(sheetVal == null ? '' : sheetVal).trim();
+        const R0 = { cls, level: 'empty', mode: null, value: '', why: '', deadImg: false };
+        const fin = (o) => Object.assign({}, R0, o);
+        if (cls === 'name') {
+          const r = cmpName(img, sh);
+          const base = { cls, level: r.level, deadImg: r.deadImg, sheetClean: r.sheetClean, imgClean: r.imgClean, dist: r.dist };
+          if (r.level === 'equal' || r.level === 'accent' || r.level === 'near') return fin(Object.assign(base, { mode: 'sheet', why: 'Sheet «' + sh + '» ≈ ảnh «' + img + '» (' + (r.level === 'near' ? 'đọc gần đúng, lệch ' + r.dist : 'khớp') + ') → giữ Sheet' }));
+          if (r.level === 'fill') return fin(Object.assign(base, { mode: 'edit', value: r.imgClean, why: 'Sheet trống → lấy từ ảnh' }));
+          if (r.level === 'diff') return fin(Object.assign(base, { mode: 'uncertain', why: 'tên trên ảnh «' + r.imgClean + '» khác hẳn Sheet «' + r.sheetClean + '» — cần người xem' }));
+          return fin(base);
+        }
+        if (cls === 'cccd') {
+          const r = cmpCccd(img, sh);
+          if (r.level === 'skip') return fin({ level: 'skip', mode: 'skip', why: r.why });
+          if (r.level === 'same' || r.level === 'keep') return fin({ level: r.level, mode: 'sheet', why: r.why || 'cùng số (lệch số 0 đầu) → giữ Sheet' });
+          if (r.level === 'fill' || r.level === 'upgrade') return fin({ level: r.level, mode: 'edit', value: r.value, why: r.level === 'upgrade' ? 'số trên ảnh tốt hơn số Sheet (12 số > 9 số 205/206 > khác)' : 'Sheet trống → lấy từ ảnh' });
+          if (r.level === 'diff') return fin({ level: 'diff', mode: 'uncertain', why: 'CCCD/MST trên ảnh «' + r.imgNum + '» khác Sheet «' + r.sheetNum + '» — cần người xem' });
+          return fin({ level: r.level });
+        }
+        if (cls === 'phone') {
+          const r = cmpPhone(img, sh);
+          if (r.level === 'skip') return fin({ level: 'skip', mode: 'skip', why: r.why });
+          if (r.level === 'same' || r.level === 'near') return fin({ level: r.level, mode: 'sheet', why: r.why || 'số đã có trên Sheet → giữ Sheet' });
+          if (r.level === 'add' || r.level === 'fill') return fin({ level: r.level, mode: 'edit', value: r.value, why: r.level === 'add' ? 'số mới — THÊM vào cuối, không xoá số cũ' : 'Sheet trống → lấy từ ảnh' });
+          if (r.level === 'multi') return fin({ level: 'multi', mode: 'uncertain', why: r.why });
+          return fin({ level: r.level });
+        }
+        if (cls === 'plate') {
+          const r = cmpPlate(img, sh);
+          if (r.level === 'equal' || r.level === 'near') return fin({ level: r.level, mode: 'sheet', why: 'biển số khớp/gần đúng → giữ Sheet' });
+          if (r.level === 'diff') return fin({ level: 'diff', mode: 'uncertain', why: 'biển số trên ảnh «' + img + '» khác Sheet «' + sh + '» — cần người xem' });
+          return fin({ level: r.level });
+        }
+        if (cls === 'note') return sh && img ? fin({ level: 'keep', mode: 'sheet', why: 'không tự sửa Ghi chú của người dùng' }) : fin({ level: img ? 'fill' : 'empty' });
+        const r = cls === 'number' ? cmpNumberId(img, sh) : cmpText(img, sh);
+        if (r.level === 'equal' || r.level === 'near') return fin({ level: r.level, mode: 'sheet', why: 'chỉ khác cách viết/gần đúng → giữ Sheet' });
+        return fin({ level: r.level });
+      }
+
+      const PROMPT_HAND =
+        'LƯU Ý CHỮ VIẾT TAY: rất dễ nhầm Phan↔Phạm, Nhơn↔Nhon, o↔ơ↔ô, u↔ư, a↔ă↔â, n↔m, dấu hỏi/ngã/nặng; số 0↔6, 1↔7, 4↔9. Với mỗi trường hãy ghi rõ ký tự/từ nào bạn KHÔNG chắc vào unsureChars (VD «chữ thứ 1: Phan hay Phạm»). ' +
+        'Chữ «(chết)»/«chết» cạnh tên là CỜ, không phải phần tên: đặt dead=true và KHÔNG đưa chữ đó vào imageValue. ' +
+        'Số CCCD / SĐT bị thiếu chữ số, bị che hoặc đọc không trọn: để imageValue rỗng và thêm key vào truongKhongRo, TUYỆT ĐỐI không đoán chữ số. ' +
+        'SĐT viết tay có thể có dấu chấm/cách giữa các chữ số, nhiều số trong 1 ô, hoặc bị xuống dòng: ghép lại theo chữ số.';
+      const PROMPT_SHEET =
+        'THAM CHIẾU GOOGLE SHEET: sheetValue là dữ liệu người dùng đã nhập/kiểm — ƯU TIÊN TIN sheetValue khi nó GẦN ĐÚNG với ảnh (khác dấu, viết tắt, thứ tự thôn/xã/huyện, hậu tố năm sinh « - 1973»). ' +
+        'Với mỗi trường: matchesSheet = sheetValue có khớp ảnh không (chấp nhận các khác biệt cách viết nêu trên); closerTo = «sheet» | «image» | «neither» (giá trị NÀO GẦN ẢNH HƠN, so sheetValue với imageValue); reason nêu lý do. ' +
+        'Chỉ coi sheetValue sai khi khác hẳn ảnh VÀ ảnh rõ nét.';
+      return { cfg: C, wlev, nameParse, cmpName, cmpCccd, cmpPhone, phoneParse, cmpPlate, cmpNumberId, cmpText, classOf, decide, PROMPT_HAND, PROMPT_SHEET };
+    })();
+    if (typeof window !== 'undefined') window.ScanAiCmp = AiCmp;   // dùng chung: scan-review.js (hiển thị) / hoàn tác (P3)
+    /*AI2:P2-1-END*/
+    /*AI2:P3-2*/ // ====== HOÀN TÁC QUYẾT ĐỊNH AI CŨ — HÀM THUẦN (không ghi Sheet; việc ghi do aiApplyCertain / nút «Rà lại» gọi đường ghi có sẵn) ======
+    // Dùng CHUNG hàm so sánh AiCmp.decide ở trên (không định nghĩa «gần đúng» riêng). Muốn nới/siết chỉ sửa AI_CMP_CFG.
+    const AiRevert = (function () {
+      const LABEL_KEY = { 'trạng thái': 'trangThaiXe', 'chủ xe': 'chuXe', 'cccd': 'cccd', 'sđt': 'soDienThoai', 'ghi chú': 'ghiChu', 'cam kết': 'tinhTrangCamKet',
+        'người sd-tên': 'nguoiSuDungTen', 'người sd-địa chỉ': 'nguoiSuDungDiaChi', 'người sd-cccd': 'nguoiSuDungCccd', 'người sd-sđt': 'nguoiSuDungSdt',
+        'người mua-tên': 'nguoiMuaTen', 'người mua-địa chỉ': 'nguoiMuaDiaChi', 'người mua-cccd': 'nguoiMuaCccd', 'người mua-sđt': 'nguoiMuaSdt' };
+      const KEY_LABEL = { trangThaiXe: 'Trạng thái', chuXe: 'Chủ xe', cccd: 'CCCD', soDienThoai: 'SĐT', ghiChu: 'Ghi chú', tinhTrangCamKet: 'Cam kết', nguoiSuDungTen: 'Người SD-Tên', nguoiSuDungDiaChi: 'Người SD-Địa chỉ', nguoiSuDungCccd: 'Người SD-CCCD', nguoiSuDungSdt: 'Người SD-SĐT', nguoiMuaTen: 'Người mua-Tên', nguoiMuaDiaChi: 'Người mua-Địa chỉ', nguoiMuaCccd: 'Người mua-CCCD', nguoiMuaSdt: 'Người mua-SĐT' };   // = TAG_LABEL của scan-review.js
+      const p2 = (n) => String(n).padStart(2, '0');
+      const dmy = (t) => { const d = new Date(t || Date.now()); return p2(d.getDate()) + '/' + p2(d.getMonth() + 1) + '/' + d.getFullYear(); };
+      const norm = (s) => String(s == null ? '' : s).trim();
+
+      // Dữ liệu cũ chưa có nhật ký: suy từ Ghi chú «⏪Trước cập nhật từ phiếu dd/mm: Chủ xe=…; CCCD=…» + «AI kiểm lần n»
+      function parseLegacyChanges(result) {
+        const txt = norm(result), out = [];
+        const lm = /AI kiểm lần (\d+): xác định đúng(?: \((\d{1,2})\/(\d{1,2})\/(\d{4})\))?/.exec(txt);
+        if (!lm) return out;
+        const n = Number(lm[1]), at = lm[4] ? new Date(Number(lm[4]), Number(lm[3]) - 1, Number(lm[2]), 12).getTime() : 0;
+        const bm = /⏪\s*Trước cập nhật từ phiếu[^:]*:\s*([^|·]*)/.exec(txt);
+        if (!bm) return out;
+        bm[1].split(/;\s+/).forEach((seg) => {
+          const i = seg.indexOf('='); if (i < 1) return;
+          const label = seg.slice(0, i).trim().toLowerCase(), from = seg.slice(i + 1).trim();
+          const key = LABEL_KEY[label]; if (!key || !from || /…$/.test(from)) return;      // giá trị cũ bị cắt (…) → không đủ tin để hoàn tác
+          out.push({ field: key, from, to: null, n, at, by: 'ai', legacy: true });
+        });
+        return out;
+      }
+
+      // Kế hoạch cho 1 mục. getCur(key) = giá trị Sheet HIỆN TẠI. opts.img = {key: giá trị đọc ảnh lần này} (không bắt buộc, dùng cho lần kiểm n).
+      // Trả [{field, from, to, n, action:'revert'|'doubt'|'keep'|'skip', why, dead}]
+      function plan(it, getCur, opts) {
+        opts = opts || {};
+        const rc = (it && it.recheck) || {}, lock = rc.locked || {};
+        let ch = Array.isArray(rc.changes) ? rc.changes.filter((c) => c && c.by === 'ai' && !c.reverted && !c.confirmed && !c.doubt) : [];   /*AI2:P3-4*/
+        if (!ch.length && !(Array.isArray(rc.changes) && rc.changes.length)) ch = parseLegacyChanges(it && it.result);   /*AI2:P3-4*/ // chỉ suy từ ghi chú khi nhật ký trống hẳn (tránh mở lại mãi)
+        const res = [];
+        ch.forEach((c) => {
+          const cur = norm(getCur(c.field)), from = norm(c.from), to = c.to == null ? cur : norm(c.to);
+          const base = { field: c.field, from, to: cur, n: c.n, at: c.at, dead: !!c.dead };
+          const L = lock[c.field];
+          if ((L && L.by === 'user') || rc.status === 'manual') return res.push(Object.assign(base, { action: 'skip', why: 'người dùng đã xác nhận / khoá — không đụng' }));
+          if (!from) return res.push(Object.assign(base, { action: 'skip', why: 'không biết giá trị cũ' }));
+          if (c.to != null && AiCmp.decide(c.field, cur, to).level !== 'equal' && norm(cur) !== to) return res.push(Object.assign(base, { action: 'skip', why: 'giá trị đã bị sửa sau lần AI — không đụng' }));
+          if (cur === from) return res.push(Object.assign(base, { action: 'skip', why: 'đã là giá trị cũ' }));
+          if (opts.img && opts.img[c.field] != null && norm(opts.img[c.field]) !== '') {
+            const iv = norm(opts.img[c.field]);
+            const dFrom = AiCmp.decide(c.field, iv, from), dCur = AiCmp.decide(c.field, iv, cur);
+            const fromOk = dFrom.mode === 'sheet', curOk = dCur.mode === 'sheet';
+            const dead = base.dead || !!dFrom.deadImg || !!dCur.deadImg;
+            if (fromOk && (!curOk || dFrom.level === 'equal' || dFrom.level === 'accent')) return res.push(Object.assign(base, { dead, action: 'revert', why: 'ảnh gần giá trị cũ hơn (' + dFrom.level + ')' }));
+            if (curOk && !fromOk) return res.push(Object.assign(base, { dead, action: 'keep', why: 'giá trị AI đã ghi gần ảnh hơn' }));
+            return res.push(Object.assign(base, { dead, action: 'doubt', why: 'chưa rõ giá trị nào đúng — để người dùng xem' }));
+          }
+          // Không có lần đọc mới: so giá trị AI đã ghi với giá trị cũ trên Sheet bằng đúng quy tắc R1
+          const d = AiCmp.decide(c.field, cur, from);
+          const dead = base.dead || !!d.deadImg;
+          if (d.mode === 'sheet' && d.level !== 'equal') return res.push(Object.assign(base, { dead, action: 'revert', why: 'AI chỉ đổi gần đúng (' + d.level + ') — về Sheet cũ' }));
+          if (d.mode === 'sheet') return res.push(Object.assign(base, { dead, action: 'skip', why: 'không khác nhau thực chất' }));
+          if (d.mode === 'uncertain') return res.push(Object.assign(base, { dead, action: 'doubt', why: 'khác nhiều — nghi vấn, người dùng quyết' }));
+          return res.push(Object.assign(base, { dead, action: 'keep', why: 'thay đổi hợp lệ (' + d.level + ')' }));
+        });
+        return res;
+      }
+
+      // Thử khô cho nhiều mục → { revert: N, doubt: M, items: [...] }
+      function dryRun(items, getCurFor, opts) {
+        const out = { revert: 0, doubt: 0, items: [] };
+        (items || []).forEach((it) => {
+          const pl = plan(it, (k) => getCurFor(it, k), opts).filter((p) => p.action === 'revert' || p.action === 'doubt');
+          if (!pl.length) return;
+          out.revert += pl.filter((p) => p.action === 'revert').length; out.doubt += pl.filter((p) => p.action === 'doubt').length;
+          out.items.push({ id: it.id, plan: pl });
+        });
+        return out;
+      }
+
+      // Dấu ghi chú đúng mẫu: «AI kiểm lần n: xác định đúng (dd/mm/yyyy) hoàn tác kết quả lần m (dd/mm/yyyy) mục Chủ xe»
+      function revertTag(n, reverted, now) {
+        const byN = {};
+        reverted.forEach((p) => { (byN[p.n] = byN[p.n] || { at: p.at, labels: [] }).labels.push(KEY_LABEL[p.field] || p.field); });
+        return Object.keys(byN).map((m) => 'AI kiểm lần ' + n + ': xác định đúng (' + dmy(now) + ') hoàn tác kết quả lần ' + m + ' (' + dmy(byN[m].at) + ') mục ' + byN[m].labels.join(', ')).join(' | ');
+      }
+      /*AI2:P3-4*/ // ---- cờ chết: PHẢI trùng DEAD_SUFFIX / DEAD_RE của scan-review.js (test tests/p3b-revert-wiring.test.js kiểm) ----
+      const DEAD_SUFFIX_L = ' (Đã chết)';
+      const DEAD_RE_L = /\s*\(\s*(?:đã\s+)?chết\s*\)\s*$/i;
+      const isDead = (s) => DEAD_RE_L.test(norm(s));
+      const deadStrip = (s) => norm(s).replace(DEAD_RE_L, '').trim();
+      const deadValue = (base) => { const b = deadStrip(base); return b ? b + DEAD_SUFFIX_L : ''; };
+      // Giá trị sẽ ghi lên Sheet khi hoàn tác (chủ xe chết → giữ cờ chết đúng cơ chế sẵn có)
+      const finalValue = (p) => (p.dead && p.field === 'chuXe') ? (isDead(p.from) ? norm(p.from) : deadValue(p.from)) : norm(p.from);
+      // Các trường AI từng đổi và còn «mở» để lần n xem lại (không tính trường người dùng khoá)
+      function reopenMap(it) {
+        const rc = (it && it.recheck) || {}, lock = rc.locked || {}, out = {};
+        if (rc.status === 'manual') return out;
+        let ch = Array.isArray(rc.changes) ? rc.changes.filter((c) => c && c.by === 'ai' && !c.reverted && !c.confirmed && !c.doubt) : [];
+        if (!ch.length && !(Array.isArray(rc.changes) && rc.changes.length)) ch = parseLegacyChanges(it && it.result);
+        ch.forEach((c) => { const L = lock[c.field]; if ((L && L.by === 'user') || !norm(c.from)) return; out[c.field] = c; });
+        return out;
+      }
+      const reopenKeys = (it) => Object.keys(reopenMap(it));
+      // Viết lại Ghi chú: bỏ «⏪Trước cập nhật…<Trường>=…» và nhãn trường trong «📷Phiếu» của lần bị hoàn tác; thêm «📷Phiếu dd/mm: Chủ xe chết» nếu có cờ chết
+      function rewriteNote(note, reverted, now, deadKeys) {
+        const labs = (reverted || []).map((p) => KEY_LABEL[p.field] || p.field), Z = '\u0000';
+        let s = norm(note);
+        if (labs.length) {
+          s = s.replace(/⏪Trước cập nhật từ phiếu (\d{1,2}\/\d{1,2}): ([^|]*)/g, (m0, dt, body) => {
+            const keep = body.split(/;\s+/).map((x) => x.trim()).filter((x) => x && !labs.some((l) => x.startsWith(l + '=')));
+            return keep.length ? '⏪Trước cập nhật từ phiếu ' + dt + ': ' + keep.join('; ') + ' ' : Z;
+          });
+          s = s.replace(/📷Phiếu (\d{1,2}\/\d{1,2}): ([^|]*)/g, (m0, dt, body) => {
+            const keep = body.split(',').map((x) => x.trim()).filter((x) => x && !labs.some((l) => x === l || x === l + ' chết'));
+            return keep.length ? '📷Phiếu ' + dt + ': ' + keep.join(', ') + ' ' : Z;
+          });
+          s = s.replace(/\s*\|\s*\u0000|\u0000\s*\|\s*|\u0000/g, '');
+        }
+        const dk = [];
+        (deadKeys || []).concat((reverted || []).filter((p) => p.dead).map((p) => p.field)).forEach((k) => { if (dk.indexOf(k) < 0) dk.push(k); });
+        if (dk.length) {
+          const d = new Date(now || Date.now()), dt = p2(d.getDate()) + '/' + p2(d.getMonth() + 1), lb = dk.map((k) => (KEY_LABEL[k] || k) + ' chết');
+          const re = new RegExp('📷Phiếu ' + dt + ': ([^|]*)');
+          const m = s.match(re);
+          if (m) { const all = m[1].split(',').map((x) => x.trim()).filter(Boolean); lb.forEach((x) => { if (all.indexOf(x) < 0) all.push(x); }); s = s.replace(re, '📷Phiếu ' + dt + ': ' + all.join(', ') + ' '); }
+          else s = (s.trim() ? s.trim() + ' | ' : '') + '📷Phiếu ' + dt + ': ' + lb.join(', ');
+        }
+        return s.trim();
+      }
+      return { parseLegacyChanges, plan, dryRun, revertTag, KEY_LABEL, DEAD_SUFFIX: DEAD_SUFFIX_L, isDead, deadStrip, deadValue, finalValue, reopenMap, reopenKeys, rewriteNote };
+    })();
+    if (typeof window !== 'undefined') window.ScanAiRevert = AiRevert;   // dùng chung: hoàn tác lần n / nút «Rà lại các quyết định AI cũ»
+    /*AI2:P3-2-END*/
 
   /* ---------- Schema Gemini: đọc ảnh + đối chiếu từng trường ---------- */
   const AI_CMP_SCHEMA = {
@@ -70,6 +440,9 @@
             confidence: { type: 'INTEGER' },     // 0..100
             reason: { type: 'STRING' },
             regionHint: { type: 'STRING' },
+            closerTo: { type: 'STRING' },        /*AI2:P2-5*/ // 'sheet' | 'image' | 'neither' — giá trị nào GẦN ảnh hơn
+            unsureChars: { type: 'STRING' },     /*AI2:P2-5*/ // ký tự/từ không chắc (Phan/Phạm…)
+            dead: { type: 'BOOLEAN' },           /*AI2:P2-5*/ // ảnh có chữ «chết» cạnh tên (cờ, không phải phần tên)
           },
           required: ['key', 'imageValue', 'imageValue2', 'matchesScan', 'matchesSheet', 'confidence', 'reason'],
         },
@@ -116,10 +489,11 @@
 
     // 3) Danh sách trường cần so (BỎ trường meta, BỎ trường đã KHÓA)
     const locked = (it.recheck && it.recheck.locked) || {};
+    const reopen = AiRevert.reopenMap(it);   /*AI2:P3-4*/
     const v = computeView(it);
     const fields = v.fields
-      .filter(f => !f.spec.meta && !locked[f.spec.key])
-      .map(f => ({ key: f.spec.key, label: f.spec.label, scanValue: String(f.scanVal == null ? '' : f.scanVal), sheetValue: String(f.dsVal == null ? '' : f.dsVal) }));
+      .filter(f => !f.spec.meta && (!locked[f.spec.key] || reopen[f.spec.key]))   /*AI2:P3-4*/ // trường AI từng đổi: mở lại để lần n xem xét
+      .map(f => ({ key: f.spec.key, label: f.spec.label, scanValue: String(f.scanVal == null ? '' : f.scanVal), sheetValue: String(reopen[f.spec.key] ? reopen[f.spec.key].from : (f.dsVal == null ? '' : f.dsVal)) }));   /*AI2:P3-4*/ // gửi giá trị Sheet CŨ (trước khi AI đổi)
     if (!fields.length) return { fields: [], truongKhongRo: [] };
 
     // #3: phiếu lạ không có bên Sheet để so — đổi prompt cho phù hợp
@@ -137,6 +511,7 @@
       ' (6) reason ngắn; (7) regionHint nếu ảnh có vùng cụ thể.\n' +
       'Lưu ý: điền đủ mọi key trong danh sách; không đọc được thì vẫn trả key đó với imageValue="" và thêm vào truongKhongRo. ' +
       'Trả về JSON đúng schema.\n\n'
+      + AiCmp.PROMPT_HAND + '\n\n' + (isOrphanPrompt ? '' : AiCmp.PROMPT_SHEET + '\n\n')   /*AI2:P2-6*/
       + (isOrphanPrompt ? 'LƯU Ý PHIẾU LẠ: sheetValue luôn rỗng (chưa có trong Sheet). Hãy đọc ảnh 2 lần thật cẩn thận (imageValue + imageValue2) cho BIỂN SỐ và các trường quan trọng; nếu 2 lần đọc lệch → để imageValue2 trống và thêm key vào truongKhongRo (coi như nghi vấn).\n\n' : '')
       + 'Danh sách trường:\n' + JSON.stringify(fields, null, 2);
 
@@ -153,6 +528,9 @@
     cmp = cmp || {};
     it.recheck = it.recheck || {}; it.recheck.uncertain = it.recheck.uncertain || {}; it.recheck.locked = it.recheck.locked || {};
     it.decisions = it.decisions || {}; it.source = it.source || {}; it.edits = it.edits || {};
+    /*AI2:P3-4*/ // LẦN n ≥ 2: xem lại trường AI đã đổi ở lần trước — giá trị cũ gần/đúng hơn thì HOÀN TÁC (không đụng trường người dùng khoá)
+    const _revHandled = new Set(), _deadKeys = [];
+    try { const _rv = await aiRevertPass(it, cmp, lan); (_rv.handled || []).forEach(k => _revHandled.add(k)); } catch (e) { console.warn('[recheck] hoàn tác quyết định lần trước lỗi:', e); }
     const before = clone(it);
     const locked = it.recheck.locked;
     const sent = new Set(cmp._keys || []);
@@ -166,6 +544,8 @@
     // Phiếu lạ: quy tắc CHẶT hơn — kiểm biển trước
     const vCheck = computeView(it);
     const isOrphan = !vCheck.found;
+    const fv = {}; (vCheck.fields || []).forEach(x => { if (x && x.spec) fv[x.spec.key] = x; });   /*AI2:P2-2*/ // giá trị Sheet (dsVal) / phiếu (scanVal) từng trường
+    const nearKept = {}, skippedKeys = {};   /*AI2:P2-2*/
     let orphanPlateIssue = '';
     if (isOrphan) {
       const plateVal = String(it.bienSo || '').trim();
@@ -195,12 +575,16 @@
     }
     // Duyệt từng trường
     for (const f of (cmp.fields || [])) {
-      if (!f || !f.key || locked[f.key] || (sent.size && !sent.has(f.key))) continue;
+      if (!f || !f.key || locked[f.key] || _revHandled.has(f.key) || (sent.size && !sent.has(f.key))) continue;   /*AI2:P3-4*/
       returned.add(f.key);
       const iv = String(f.imageValue || '').trim();
       const twoReads = iv !== '' && _normKey(iv) === _normKey(f.imageValue2);
       const conf = Number(f.confidence) || 0;
       const trust = isOrphan ? ORPHAN_TRUST_MIN : THRESH_CONFIDENT;
+      /*AI2:P2-3*/ // QUYẾT ĐỊNH THAM CHIẾU SHEET (hàm so sánh duy nhất AiCmp.decide): gần đúng → giữ Sheet; thiếu số → bỏ qua; mâu thuẫn → nghi vấn
+      const _dec = isOrphan ? null : AiCmp.decide(f.key, iv, (fv[f.key] || {}).dsVal);
+      f._dead = !!(f.dead || (_dec && _dec.deadImg));   /*AI2:P3-5*/ // «(chết)» là CỜ riêng, không phải phần tên
+      if (_dec && _dec.mode === 'skip') { skippedKeys[f.key] = { why: _dec.why, lan, at: Date.now() }; continue; }   // phiếu ghi thiếu số: bỏ qua trường, không ghi, không coi là sai
       let ok = twoReads && conf >= trust && !khongRo.has(f.key), mode = '';
       if (ok) {
         if (isOrphan) {
@@ -209,7 +593,11 @@
           // Trường meta / trường tự do khác: giữ nguyên giá trị đã đọc (không ghi đè vì không có nguồn chuẩn)
           else mode = 'keep';
         } else {
-          if (f.matchesSheet) mode = 'sheet';
+          /*AI2:P2-4*/ // kết quả so sánh với Sheet QUYẾT ĐỊNH trước; chỉ khi hàm so sánh không kết luận (mode null) mới dùng cờ matchesSheet/matchesScan của Gemini như cũ
+          if (_dec && _dec.mode === 'sheet') { mode = 'sheet'; if (_dec.level !== 'equal') nearKept[f.key] = { sheet: String((fv[f.key] || {}).dsVal || ''), img: iv, level: _dec.level, why: _dec.why, deadImg: !!(_dec.deadImg || f.dead), lan, at: Date.now() }; }
+          else if (_dec && _dec.mode === 'edit') { const clean = SAFE_FREE[f.key] ? SAFE_FREE[f.key](_dec.value) : _dec.value; if (clean) { mode = 'edit'; f._clean = clean; } }
+          else if (_dec && _dec.mode === 'uncertain') { ok = false; f.reason = _dec.why; }
+          else if (f.matchesSheet) mode = 'sheet';
           else if (f.matchesScan) mode = 'scan';
           else if (SAFE_FREE[f.key]) { const clean = SAFE_FREE[f.key](iv); if (clean) { mode = 'edit'; f._clean = clean; } }
           if (!mode) ok = false;
@@ -233,9 +621,10 @@
         }
       }
     }
-    sent.forEach(k => { if (!returned.has(k) && !locked[k]) uncertain.push({ key: k, imageValue: '', matchesScan: false, matchesSheet: false, confidence: 0, reason: 'AI không trả kết quả cho trường này' }); });
+    sent.forEach(k => { if (!returned.has(k) && !locked[k] && !_revHandled.has(k)) uncertain.push(   /*AI2:P3-4*/{ key: k, imageValue: '', matchesScan: false, matchesSheet: false, confidence: 0, reason: 'AI không trả kết quả cho trường này' }); });
 
     it.recheck.lan = lan; it.recheck.lastAt = Date.now();
+    if (Object.keys(skippedKeys).length) it.recheck.skipped = Object.assign(it.recheck.skipped || {}, skippedKeys);   /*AI2:P2-8*/ // trường phiếu thiếu số: bỏ qua
     if (it.recheck.status === 'error') delete it.recheck.status;
     delete it.recheck.lastError; delete it.recheck.uncertain._error;
 
@@ -254,6 +643,13 @@
       const certainKeys = [];
       for (const f of certain) {
         const k = f.key; certainKeys.push(k);
+        /*AI2:P3-1*/ // NHẬT KÝ THAY ĐỔI AI (để lần kiểm n≥2 hoàn tác chính xác): lưu giá trị Sheet TRƯỚC khi AI đổi
+        it.recheck.changes = it.recheck.changes || []; it.recheck.kept = it.recheck.kept || {};
+        if (f._mode === 'scan' || f._mode === 'edit') {
+          const _from = String((fv[k] || {}).dsVal == null ? '' : (fv[k] || {}).dsVal), _to = String(f._mode === 'edit' ? f._clean : ((fv[k] || {}).scanVal == null ? '' : (fv[k] || {}).scanVal));
+          if (_from !== _to) it.recheck.changes.push({ field: k, from: _from, to: _to, n: lan, at: Date.now(), by: 'ai', dead: !!f.dead });
+        }
+        if (nearKept[k]) it.recheck.kept[k] = nearKept[k];   /*AI2:P2-7*/ // «AI kiểm lần n: đọc gần đúng, giữ Sheet» — lưu để hiển thị/hoàn tác
         if (f._mode === 'sheet') { it.source[k] = 'sheet'; it.decisions[k] = 'skip'; }
         else if (f._mode === 'scan') { it.source[k] = 'scan'; it.decisions[k] = 'apply'; }
         else if (f._mode === 'edit') { it.edits[k] = f._clean; it.source[k] = 'scan'; it.decisions[k] = 'apply'; }
@@ -266,14 +662,15 @@
       await saveItem(it);
 
       const d = new Date(), p2 = n => String(n).padStart(2, '0');
-      const aiTag = `AI kiểm lần ${lan}: xác định đúng (${p2(d.getDate())}/${p2(d.getMonth() + 1)}/${d.getFullYear()})`;
+      const _nearOnly = Object.keys(nearKept).length > 0 && certain.every(f => f._mode === 'sheet' || f._mode === 'keep') && !_deadKeys.length;   /*AI2:P3-5*/
+            const aiTag = `AI kiểm lần ${lan}: ${_nearOnly ? 'đọc gần đúng, giữ Sheet' : 'xác định đúng'} (${p2(d.getDate())}/${p2(d.getMonth() + 1)}/${d.getFullYear()})`;   /*AI2:P3-5*/
       const v2 = computeView(it);
       if (v2.found && v2.row) {
         // Đường cũ: phiếu thường → applyFoundItem
         const ks = v2.fields.map(f => f.spec.key);
         rowId = v2.row._rowId;
         rowBefore = R.rowSnap ? R.rowSnap(v2.row, ks) : null;
-        const r = await applyFoundItem(v2, certainKeys, { aiTag });
+        const r = await applyFoundItem(v2, certainKeys, { aiTag, noteRewrite: _deadKeys.length ? ((n) => AiRevert.rewriteNote(n, [], new Date(), _deadKeys)) : undefined });   /*AI2:P3-5*/
         wrote = (r && r.writes) || 0;
         rowAfter = R.rowSnap ? R.rowSnap(v2.row, ks) : null;
       } else if (isOrphan) {
@@ -328,6 +725,114 @@
 
     try { if (typeof record === 'function') record(`AI kiểm lần ${lan} – ${it.bienSoRaw || 'xe'}${isOrphan ? ' (phiếu lạ)' : ''}`, [{ id: it.id, before, after: clone(it), rowId, rowBefore, rowAfter }]); } catch (_) {}
     return { certain: certain.length, uncertain: uncertain.length, wrote, orphanPushed, orphanPlateIssue };
+  }
+
+  /*AI2:P3-6*/ // ====== HOÀN TÁC QUYẾT ĐỊNH AI CŨ: ghi qua ĐÚNG đường có sẵn (sheetfix → applyFoundItem → updateSingleRowFields), có record để hoàn tác ======
+  const _curSheet = (view, k) => { const f = ((view && view.fields) || []).find(x => x.spec && x.spec.key === k); return f ? f.dsVal : ''; };
+  function _markChange(it, p, flag, lan) {
+    it.recheck.changes = it.recheck.changes || [];
+    let c = it.recheck.changes.find(x => x && x.field === p.field && x.n === p.n && x.by === 'ai' && !x.reverted && !x.confirmed && !x.doubt);
+    if (!c) { c = { field: p.field, from: p.from, to: p.to, n: p.n, at: p.at, by: 'ai', legacy: true }; it.recheck.changes.push(c); }
+    c[flag] = { n: lan, at: Date.now() };
+    return c;
+  }
+  async function aiApplyRevert(it, lan, plans, collect) {
+    it.recheck = it.recheck || {}; it.recheck.uncertain = it.recheck.uncertain || {}; it.recheck.locked = it.recheck.locked || {};
+    it.decisions = it.decisions || {}; it.source = it.source || {}; it.edits = it.edits || {}; it.sheetEdits = it.sheetEdits || {};
+    const todo = plans.filter(p => p.action === 'revert'), doubts = plans.filter(p => p.action === 'doubt');
+    const out = { reverted: 0, doubt: 0 };
+    if (!todo.length && !doubts.length) return out;
+    const v0 = computeView(it);
+    if (!v0.found || !v0.row) return out;                       // phiếu lạ: không có dòng Sheet để hoàn tác
+    const before = clone(it), now = Date.now();
+    doubts.forEach(p => {
+      _markChange(it, p, 'doubt', lan);
+      it.recheck.uncertain[p.field] = { imageValue: String(p.img || ''), matchesScan: false, matchesSheet: false, confidence: 0, reason: 'Rà lại quyết định AI lần ' + p.n + ': ' + p.why + ' (Sheet cũ «' + p.from + '», AI đã ghi «' + p.to + '»)', lan, at: now };
+      it.decisions[p.field] = 'later';
+      if (it.recheck.locked[p.field] && it.recheck.locked[p.field].by === 'ai') delete it.recheck.locked[p.field];
+      out.doubt++;
+    });
+    const keys = [];
+    todo.forEach(p => {
+      const val = AiRevert.finalValue(p);
+      it.sheetEdits[p.field] = val; it.decisions[p.field] = 'sheetfix'; it.source[p.field] = 'sheet';
+      it.edits[p.field] = p.field === 'chuXe' ? AiRevert.deadStrip(val) : val;          // phía «TỪ PHIẾU SCAN» cho khớp
+      it.recheck.locked[p.field] = { by: 'ai', at: now, confidence: 100, lan };
+      delete it.recheck.uncertain[p.field];
+      _markChange(it, p, 'reverted', lan); keys.push(p.field); out.reverted++;
+    });
+    it.recheck.lan = Math.max(Number(it.recheck.lan) || 0, lan); it.recheck.lastAt = now;
+    if (keys.length) {
+      if (typeof markFieldsChecked === 'function') markFieldsChecked(it, keys); else keys.forEach(k => { it.fieldChecked = it.fieldChecked || {}; it.fieldChecked[k] = true; });
+      const nowD = new Date(), aiTag = AiRevert.revertTag(lan, todo, nowD);
+      const v2 = computeView(it);
+      const ks = v2.fields.map(f => f.spec.key), rowId = v2.row._rowId;
+      const rowBefore = R.rowSnap ? R.rowSnap(v2.row, ks) : null;
+      await applyFoundItem(v2, keys, { aiTag, noteRewrite: (n) => AiRevert.rewriteNote(n, todo, nowD) });
+      const rowAfter = R.rowSnap ? R.rowSnap(v2.row, ks) : null;
+      const chg = { id: it.id, before, after: clone(it), rowId, rowBefore, rowAfter };
+      if (collect) collect.push(chg); else { try { if (typeof record === 'function') record(`AI kiểm lần ${lan} – hoàn tác quyết định lần trước – ${it.bienSoRaw || 'xe'}`, [chg]); } catch (_) {} }
+    } else await saveItem(it);
+    if (doubts.length) await _writeUncertainMeta(it, lan, doubts.map(p => ({ key: p.field })));
+    return out;
+  }
+  // Xem lại các trường AI từng đổi. cmp = kết quả Gemini lần n (có thể null = chỉ so giá trị AI ghi với giá trị Sheet cũ)
+  async function aiRevertPass(it, cmp, lan, collect) {
+    const res = { reverted: 0, doubt: 0, handled: [] };
+    const map = AiRevert.reopenMap(it);
+    if (!Object.keys(map).length) return res;
+    const v = computeView(it); if (!v.found || !v.row) return res;
+    const img = {}, dead = {}, khongRo = new Set(((cmp && cmp.truongKhongRo) || []).map(String));
+    ((cmp && cmp.fields) || []).forEach(f => {
+      if (!f || !map[f.key]) return;
+      const iv = String(f.imageValue || '').trim();
+      if (iv && _normKey(iv) === _normKey(f.imageValue2) && (Number(f.confidence) || 0) >= THRESH_CONFIDENT && !khongRo.has(f.key)) img[f.key] = iv;   // chỉ tin lần đọc nhất quán, rõ
+      dead[f.key] = !!f.dead;
+    });
+    const plans = AiRevert.plan(it, (k) => _curSheet(v, k), { img });
+    plans.forEach(p => { if (dead[p.field]) p.dead = true; if (img[p.field]) p.img = img[p.field]; });
+    it.recheck = it.recheck || {};
+    plans.filter(p => p.action === 'keep' || (p.action === 'skip' && !/người dùng/.test(p.why))).forEach(p => _markChange(it, p, 'confirmed', lan));
+    const r = await aiApplyRevert(it, lan, plans, collect);
+    if (!r.reverted && !r.doubt && plans.length) await saveItem(it);
+    plans.filter(p => p.action === 'revert' || p.action === 'doubt').forEach(p => res.handled.push(p.field));
+    res.reverted = r.reverted; res.doubt = r.doubt;
+    return res;
+  }
+  // Nút «↩ Rà lại các quyết định AI cũ»: thử khô → hỏi → chạy ngầm (nhường người dùng) → MỘT bước hoàn tác chung trong lịch sử
+  async function revertAuditRun(opts) {
+    opts = opts || {};
+    if (window._aiAuditRunning || window._aiRecheckRunning) { toast('Đang có tiến trình AI khác chạy — thử lại sau.', true); return null; }
+    window._aiAuditRunning = true;
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    try {
+      const cache = new Map();
+      const viewOf = (x) => { let v = cache.get(x.id); if (!v) { v = computeView(x); cache.set(x.id, v); } return v; };
+      const all = (await DB.dbGetAll(ST_ITEMS)).map(normItem).filter(x => AiRevert.reopenKeys(x).length && viewOf(x).found);
+      const dry = AiRevert.dryRun(all, (x, k) => _curSheet(viewOf(x), k));
+      const nRev = dry.items.filter(x => x.plan.some(p => p.action === 'revert')).length;
+      const nDoubt = dry.items.filter(x => x.plan.some(p => p.action === 'doubt')).length;
+      const summary = { revertItems: nRev, doubtItems: nDoubt, items: dry.items.length };
+      if (opts.dry) return summary;
+      if (!nRev && !nDoubt) { toast('Không có quyết định AI cũ nào cần hoàn tác.'); return summary; }
+      const okGo = (opts.confirm === false) || window.confirm(`Rà lại các quyết định AI cũ:\n• ${nRev} mục sẽ hoàn tác về giá trị Sheet cũ\n• ${nDoubt} mục sẽ chuyển NGHI VẤN cho bạn xem\nChạy ngầm bây giờ? (Có thể hoàn tác bằng nút Hoàn tác ở màn So sánh)`);
+      if (!okGo) return summary;
+      const collect = []; let done = 0, rev = 0, dbt = 0;
+      for (const row of dry.items) {
+        while (S.isBusy && S.isBusy()) await sleep(1500);                 // nhường người dùng đang quét phiếu
+        const raw = await DB.dbGet(ST_ITEMS, row.id); if (!raw) continue;
+        const it = normItem(raw);
+        const lan = (Number(it.recheck.lan) || 0) + 1;
+        try { const r = await aiRevertPass(it, null, lan, collect); rev += r.reverted; dbt += r.doubt; }
+        catch (e) { console.warn('[recheck] rà lại lỗi ở mục ' + row.id, e); }
+        done++; if (done % 5 === 0) { try { const el = document.getElementById('rvFooterSummary'); if (el) el.textContent = `🤖 Rà lại quyết định AI cũ: ${done}/${dry.items.length}…`; } catch (_) {} }
+        await sleep(40);
+      }
+      try { if (collect.length && typeof record === 'function') record(`Rà lại quyết định AI cũ (${collect.length} mục)`, collect); } catch (_) {}
+      await refreshReviewUi(true); refreshMainTable();
+      toast(`Rà lại xong: hoàn tác ${rev} trường, ${dbt} trường chuyển nghi vấn.`);
+      return Object.assign(summary, { reverted: rev, doubt: dbt });
+    } finally { window._aiAuditRunning = false; }
   }
 
   // Ghi meta "AI kiểm lần n: còn nghi vấn" lên cột Kết quả đối chiếu phiếu — KHÔNG đụng dữ liệu trường
@@ -449,13 +954,15 @@
         if ((Number(r.errLan) || 0) >= prog.lan) return false;
         const v = computeView(x);
         const locked = r.locked || {};
+        const reopen = AiRevert.reopenMap(x);   /*AI2:P3-8*/ // trường AI từng đổi ở lần trước: mở lại để lần n xem xét / hoàn tác (khoá của người dùng vẫn giữ)
+        const open = (f) => !f.spec.meta && (!locked[f.spec.key] || !!reopen[f.spec.key]);   /*AI2:P3-8*/
         // #3: phiếu lạ VẪN cho chạy AI — nhưng chỉ khi chưa ghi thành công vào Sheet, và biển số đã có
         if (!v.found) {
           if (!x.bienSo) return false;                                // chưa có biển → chưa ghi được
           if (x.orphanSheet && x.orphanDecision === 'apply' && x.orphanExtraSig === (R.orphanSig ? R.orphanSig(x) : x.orphanExtraSig)) return false; // đã ghi đủ → không gửi lại
-          return v.fields.some(f => !f.spec.meta && !locked[f.spec.key]);
+          return v.fields.some(open);   /*AI2:P3-8*/
         }
-        return v.fields.some(f => !f.spec.meta && !locked[f.spec.key]);
+        return v.fields.some(open);   /*AI2:P3-8*/
       };
       const ids = all.filter(need).map(x => x.id);
       prog.total = (prog.done || 0) + ids.length;
@@ -693,6 +1200,8 @@
         _idbGetProg().then(pr => { if (pr && pr.lan) return resumeRecheck(); return recheckAllUnchecked(); }).catch(() => {});
       }, true);
     }
+    const btnRev = document.getElementById('btnRevertOldAi');   /*AI2:P3-6*/
+    if (btnRev && !btnRev._rvBound) { btnRev._rvBound = true; btnRev.addEventListener('click', (e) => { e.preventDefault(); revertAuditRun().catch(err => toast('Rà lại lỗi: ' + (err && err.message || err), true)); }); }
     ensureManualObserver();
   }
 
@@ -724,6 +1233,7 @@
     stop: () => { window._aiRecheckAbort = true; },
     pause: pauseRecheck, resume: resumeRecheck, stopHard: stopRecheckHard, getProgress: getRecheckProgress,
     clearProgress: () => { _idbClearProg(); },
+    auditOldAi: revertAuditRun, aiRevertPass, aiApplyRevert,   /*AI2:P3-6*/
   };
   // Mở lại web: chạy tiếp tiến độ dang dở (nếu có) sau khi hệ thống ổn định, rồi kiểm tra định kỳ
   setTimeout(() => { resumeIfPending().catch(() => {}); }, 25000);

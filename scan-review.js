@@ -173,7 +173,7 @@ const ScanReview = (() => {
 
   /* ---- «Chủ xe đã chết»: hậu tố « (Đã chết)» nối vào tên chủ xe bên Google Sheet ---- */
   const DEAD_SUFFIX = ' (Đã chết)';
-  const DEAD_RE = /\s*\(\s*đã\s+chết\s*\)\s*$/i;
+  const DEAD_RE = /\s*\(\s*(?:đã\s+)?chết\s*\)\s*$/i;   /*AI2:P3-7*/ // nhận cả «(Đã chết)» (cơ chế sẵn có) lẫn «(chết)» mà AI từng ghi sai
   const isDead = (name) => DEAD_RE.test(String(name || ''));
   const stripDead = (name) => String(name || '').replace(DEAD_RE, '').trim();
 
@@ -1012,7 +1012,7 @@ const ScanReview = (() => {
   // Lưu mục + báo cho scan-sync.js đẩy lại meta phiếu lên online (trước đây thiếu sự kiện này nên thay đổi đối chiếu không lên Drive)
   async function saveItem(it) { it.updatedAt = Date.now(); await DB.dbPut(ST_ITEMS, it); S.emit('itemsChanged', { scanId: it.scanId }); }
   // Gỡ dấu «AI kiểm lần n: …» cũ trước khi nối dấu mới (chạy lại không nhân đôi dấu)
-  const AI_TAG_RE = /(?:\s*[|·]\s*)?AI kiểm lần \d+: (?:xác định đúng|còn nghi vấn)(?: \(\d{1,2}\/\d{1,2}\/\d{4}\))?/g;
+  const AI_TAG_RE = /(?:\s*[|·]\s*)?AI kiểm lần \d+: (?:xác định đúng|còn nghi vấn|đọc gần đúng, giữ Sheet)(?: \(\d{1,2}\/\d{1,2}\/\d{4}\))?(?: hoàn tác kết quả lần \d+ \(\d{1,2}\/\d{1,2}\/\d{4}\) mục [^|·]*)?/g;   /*AI2:P3-3*/ // gỡ cả dấu «hoàn tác…» và «giữ Sheet» để chạy lại không nhân đôi
   const stripAiTag = (s) => String(s == null ? '' : s).replace(AI_TAG_RE, '').replace(/^\s*[|·]\s*/, '').trim();
   // Người dùng xác nhận trường nào thì KHÓA trường đó: AI không đọc lại / không sửa ở mọi lần kiểm sau
   function lockUser(it, keys) {
@@ -1056,7 +1056,8 @@ const ScanReview = (() => {
     // updateRow_() trong Apps Script tự tạo cột chưa có.
     // AI tag: chỉ append khi opts.aiTag có — KHÔNG đổi cú pháp ghi hiện tại
     if (opts && opts.aiTag) {
-      const noteCurrent = stripAiTag((toWrite.ghiChu != null) ? toWrite.ghiChu : row.ghiChu);
+      const noteCurrent0 = stripAiTag((toWrite.ghiChu != null) ? toWrite.ghiChu : row.ghiChu);
+      const noteCurrent = (opts && typeof opts.noteRewrite === 'function') ? String(opts.noteRewrite(noteCurrent0) || '').trim() : noteCurrent0;   /*AI2:P3-7*/ // tuỳ chọn mới: viết lại Ghi chú khi hoàn tác / đánh dấu chết (không đổi chữ ký hàm)
       const sep = noteCurrent ? ' | ' : '';
       toWrite.ghiChu = noteCurrent + sep + opts.aiTag;
       it.aiTag = opts.aiTag;
