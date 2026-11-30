@@ -694,6 +694,7 @@
         <button type="button" class="btn btn-ghost btn-sm" id="btnNextUncertain" title="Đi tới mục nghi vấn kế tiếp và cuộn tới trường nghi vấn đầu tiên">⚖ Kiểm thủ công mục nghi vấn</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btnRecheckAll" title="Gọi Gemini đối chiếu ảnh phiếu với Sheet cho tất cả mục chưa kiểm (chạy ngầm)">🔁 Kiểm lại tất cả chưa kiểm (AI)</button>
         <button type="button" class="btn btn-ghost btn-sm" id="btnRevertOldAi" title="Quét các mục AI đã sửa ở lần trước: đọc gần đúng thì trả về giá trị Sheet cũ, khác nhiều thì đánh dấu nghi vấn. Có báo trước số mục, hoàn tác được.">↩ Rà lại các quyết định AI cũ</button><!--AI2:P3-6-->
+                <button type="button" class="btn btn-ghost btn-sm" id="btnAuditMulti" title="Quét các xe có nhiều phiếu: tìm chỗ AI ghi sai vai trò (tên người mua vào Chủ xe, «Còn sử dụng» đè «Đã bán chưa sang tên»…), trả giá trị cũ về đúng cột, điền Người sử dụng xe. Có báo trước số xe, hoàn tác được.">🧾 Rà lại các xe nhiều phiếu</button><!--NP:P4-5-->
         <label class="rv-tool-lbl" title="Ghi vào cột «Người thực hiện» của mỗi xe khi áp dụng (Sheet đã có người khác thì giữ nguyên)">👤 Người thực hiện:
           <select id="rvAssignee" class="row-inline-select"></select></label>
         <label class="chk-inline" title="Khi lấy dữ liệu từ phiếu, nối dấu «📷Phiếu dd/mm: CCCD, SĐT» vào cột Ghi Chú để sau này biết nguồn"><input type="checkbox" id="rvChkTag" checked> Ghi dấu 📷 nguồn phiếu</label>
@@ -719,6 +720,7 @@
             </span>
           </div>
           <div id="rvImgInfo" class="hint"></div>
+                    <div id="rvPageNav" class="rv-pagenav" style="display:none;flex-wrap:wrap;gap:4px;align-items:center;padding:4px 8px"></div><!--NP:P1-7-->
           <div id="rvImgBody" class="rv-imgpane-body"></div>
           <div id="rvImgActions" class="rv-imgpane-actions"></div>
         </aside>

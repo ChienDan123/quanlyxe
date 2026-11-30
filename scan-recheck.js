@@ -423,7 +423,98 @@
     if (typeof window !== 'undefined') window.ScanAiRevert = AiRevert;   // dùng chung: hoàn tác lần n / nút «Rà lại các quyết định AI cũ»
     /*AI2:P3-2-END*/
 
-  /* ---------- Schema Gemini: đọc ảnh + đối chiếu từng trường ---------- */
+    /*NP:P4-1*/ // ====== ĐÁNH GIÁ LẠI CẢ NHÓM THEO VAI TRÒ PHIẾU (R4) — HÀM THUẦN. Vai trò do window.ScanRole (scan-review.js) quyết định, KHÔNG định nghĩa lần hai ======
+    // Muốn đổi trường «của chủ cũ» / tên trạng thái / nhóm cột «Người sử dụng xe» (AH–AK) thì chỉ sửa ROLE_AUDIT_CFG.
+    const ROLE_AUDIT_CFG = {
+      OWNER_FIELDS: ['chuXe', 'cccd', 'soDienThoai', 'trangThaiXe'],     // trường của CHỦ CŨ: phiếu người mua KHÔNG được ghi đè
+      SOLD_UNKNOWN: 'Bán không rõ người sử dụng',
+      SOLD_KNOWN: 'Đã bán chưa sang tên',
+      PARTY_RE: /^nguoiSuDung(Ten|DiaChi|Cccd|Sdt)$/,                    // 4 trường nhóm «Người sử dụng xe» (AH–AK)
+      PARTY_CMP: { nguoiSuDungTen: 'chuXe', nguoiSuDungDiaChi: 'diaChi', nguoiSuDungCccd: 'cccd', nguoiSuDungSdt: 'soDienThoai' },   // lớp so sánh AiCmp.decide cho từng trường
+      AUTO_ON_NEW_SCAN: true,                                            /*NP:P4-9*/ // true: khi quét thêm phiếu cho cùng biển, tự đánh giá lại nhóm (im lặng, có record để hoàn tác); false: chỉ dùng nút
+          PROG_KEY: 'aiRoleAuditProgressV1',
+    };
+    const AiRoleAudit = (function () {
+      const C = ROLE_AUDIT_CFG, norm = (s) => String(s == null ? '' : s).trim();
+      const SR = () => ((typeof window !== 'undefined' && window.ScanRole) || null);
+      // Thay đổi do AI còn «mở» (nhật ký it.recheck.changes; chưa có nhật ký thì suy từ ghi chú — dùng đúng hàm của AiRevert)
+      function changesOf(it) {
+        const rc = (it && it.recheck) || {};
+        let ch = Array.isArray(rc.changes) ? rc.changes.filter((c) => c && c.by === 'ai' && !c.reverted && !c.confirmed && !c.doubt) : [];
+        if (!ch.length && !(Array.isArray(rc.changes) && rc.changes.length)) ch = AiRevert.parseLegacyChanges(it && it.result);
+        return ch;
+      }
+      // Người dùng đã khoá / xác nhận tay? (AI tự khoá cùng lúc đánh dấu fieldChecked nên chỉ coi là «người dùng» khi KHÔNG có khoá của AI)
+      function userTouched(it, k) {
+        const L = (((it && it.recheck) || {}).locked || {})[k];
+        if (L && L.by === 'user') return true;
+        return !!(it && it.fieldChecked && it.fieldChecked[k] && !(L && L.by === 'ai'));
+      }
+      // Vai trò của phiếu TÍNH THEO CHỦ XE TRƯỚC KHI AI GHI (nếu AI đã đè tên người mua vào «Chủ xe», so với Sheet hiện tại sẽ ra «chủ hiện tại» — sai)
+      function roleBefore(it, getCur, ch) {
+        const S0 = SR(); if (!S0 || !it) return { role: '', pre: false };
+        if (it.roleBy === 'user' && it.role) return { role: it.role, pre: false };          // người dùng chọn: KHOÁ
+        const own = (ch || []).find((c) => c.field === 'chuXe' && norm(c.from));
+        if (!own) return { role: S0.effRole(it), pre: false };
+        const cc = (ch || []).find((c) => c.field === 'cccd' && norm(c.from));
+        const r = S0.decideRole(it, { chuXe: norm(own.from), cccd: cc ? norm(cc.from) : norm(getCur('cccd')) });
+        return { role: r.role, pre: true, why: r.why, conf: r.conf };
+      }
+      // Kế hoạch hoàn tác theo vai trò → [{field, from, to, n, at, dead, action:'revert'|'doubt'|'skip', why}] (cùng dạng AiRevert.plan để đi qua aiApplyRevert)
+      function planRole(it, getCur, ctx) {
+        const S0 = SR(), out = []; if (!S0 || !it) return out;
+        if (((it.recheck) || {}).status === 'manual') return out;
+        const ch = changesOf(it); if (!ch.length) return out;
+        const rb = roleBefore(it, getCur, ch), ROLE = S0.ROLE;
+        ch.forEach((c) => {
+          const k = c.field; if (C.OWNER_FIELDS.indexOf(k) < 0) return;
+          const cur = norm(getCur(k)), from = norm(c.from), to = c.to == null ? cur : norm(c.to), lb = AiRevert.KEY_LABEL[k] || k;
+          const base = { field: k, from, to: cur, n: c.n, at: c.at, dead: !!c.dead, role: rb.role, byRole: true };
+          const add = (action, why, extra) => { out.push(Object.assign(base, extra || {}, { action, why })); };
+          if (userTouched(it, k)) return add('skip', 'người dùng đã xác nhận / khoá — không đụng');
+          if (c.to != null && cur !== to && AiCmp.decide(k, cur, to).level !== 'equal') return add('skip', 'giá trị đã bị sửa sau lần AI — không đụng');
+          if (rb.role === ROLE.BUYER) {
+            if (!from) return add('doubt', 'phiếu người mua nhưng không biết giá trị cũ của «' + lb + '» — người dùng xem');
+            if (k === 'chuXe' && AiCmp.cmpName(from, to).level !== 'diff') return add('skip', 'chỉ khác nhẹ — để quy tắc «gần đúng» xử lý');
+            if (cur === from) return add('skip', 'đã là giá trị cũ');
+            return add('revert', 'phiếu NGƯỜI MUA/đang sử dụng — không được ghi đè «' + lb + '» của chủ cũ');
+          }
+          if (k === 'trangThaiXe' && rb.role === ROLE.OLD && ctx && ctx.groupHasBuyer && cur === C.SOLD_UNKNOWN) return add('revert', 'đã có phiếu người mua xác định được người mua — không dùng «' + C.SOLD_UNKNOWN + '»', { from: C.SOLD_KNOWN });
+          return add('skip', 'không thuộc lỗi vai trò');
+        });
+        return out;
+      }
+      // Điền 4 trường «Người sử dụng xe» (AH–AK) từ phiếu người mua. Chỉ điền ô TRỐNG; ô đã có người khác → nghi vấn, không ghi đè.
+      function planFill(it, view) {
+        const S0 = SR(), out = [];
+        if (!S0 || !it || !view || !view.found || !view.row) return out;
+        if (S0.effRole(it) !== S0.ROLE.BUYER || ((it.recheck) || {}).status === 'manual') return out;
+        (view.fields || []).forEach((f) => {
+          const k = f && f.spec && f.spec.key; if (!k || !C.PARTY_RE.test(k)) return;
+          const sv = norm(f.scanVal), dv = norm(f.dsVal); if (!sv) return;
+          if (userTouched(it, k)) return out.push({ field: k, value: sv, action: 'skip', why: 'người dùng đã xác nhận / khoá' });
+          if (!dv) return out.push({ field: k, value: sv, action: 'fill', why: 'ô trống → lấy từ phiếu người mua' });
+          const d = AiCmp.decide(C.PARTY_CMP[k] || 'text', sv, dv);
+          if (d.mode === 'sheet' || norm(sv) === norm(dv)) return out.push({ field: k, value: sv, action: 'skip', why: 'đã có, trùng/gần đúng' });
+          return out.push({ field: k, value: sv, action: 'doubt', why: 'ô «Người sử dụng» đã có «' + dv + '», phiếu người mua ghi «' + sv + '» — người dùng quyết' });
+        });
+        return out;
+      }
+      // Nhóm đã có phiếu người mua xác định được người mua? (vai trò tính theo chủ xe TRƯỚC khi AI ghi)
+      function hasBuyer(members, it, getCurOf) {
+        const S0 = SR(); if (!S0) return false;
+        return (members || []).some((m) => {
+          if (!m || m.id === it.id || m.scanId === it.scanId) return false;
+          const sd = m.scanData || {}; if (!norm(sd.chuPhieu || sd.chuXe)) return false;
+          return roleBefore(m, (k) => getCurOf(m, k), changesOf(m)).role === S0.ROLE.BUYER;
+        });
+      }
+      return { CFG: C, changesOf, userTouched, roleBefore, planRole, planFill, hasBuyer };
+    })();
+    if (typeof window !== 'undefined') window.ScanAiRoleAudit = AiRoleAudit;
+    /*NP:P4-1-END*/
+
+    /* ---------- Schema Gemini: đọc ảnh + đối chiếu từng trường ---------- */
   const AI_CMP_SCHEMA = {
     type: 'OBJECT',
     properties: {
@@ -476,7 +567,7 @@
     }
     // 1) Nạp phiếu (ảnh)
     let rec = await DB.dbGet(ST_SCANS, it.scanId);
-    if (rec && window.ScanSync && !rec.frontBlob && rec.cloud) rec = await ScanSync.ensureBlobs(rec);
+    if (rec && window.ScanSync && rec.cloud && (!rec.frontBlob || ((Number(rec.pageCount) || 0) - 2 > (rec.extraBlobs || []).filter((x) => x && x.blob).length))) rec = await ScanSync.ensureBlobs(rec);   /*NP:P5-3*/
     if (!rec || !rec.frontBlob) throw new Error('Không tìm thấy ảnh phiếu trong máy này để kiểm lại.');
 
     // 2) Dựng parts: ảnh + prompt
@@ -530,7 +621,8 @@
     it.decisions = it.decisions || {}; it.source = it.source || {}; it.edits = it.edits || {};
     /*AI2:P3-4*/ // LẦN n ≥ 2: xem lại trường AI đã đổi ở lần trước — giá trị cũ gần/đúng hơn thì HOÀN TÁC (không đụng trường người dùng khoá)
     const _revHandled = new Set(), _deadKeys = [];
-    try { const _rv = await aiRevertPass(it, cmp, lan); (_rv.handled || []).forEach(k => _revHandled.add(k)); } catch (e) { console.warn('[recheck] hoàn tác quyết định lần trước lỗi:', e); }
+    try { const _ra = await aiRolePassOne(it, lan); (_ra.handled || []).forEach(k => _revHandled.add(k)); } catch (e) { console.warn('[recheck] đánh giá lại nhóm theo vai trò lỗi:', e); }   /*NP:P4-3*/ // vai trò phiếu quyết định TRƯỚC (hoàn tác ghi sai + điền Người sử dụng xe), rồi mới tới hoàn tác gần đúng
+        try { const _rv = await aiRevertPass(it, cmp, lan); (_rv.handled || []).forEach(k => _revHandled.add(k)); } catch (e) { console.warn('[recheck] hoàn tác quyết định lần trước lỗi:', e); }
     const before = clone(it);
     const locked = it.recheck.locked;
     const sent = new Set(cmp._keys || []);
@@ -836,7 +928,154 @@
   }
 
   // Ghi meta "AI kiểm lần n: còn nghi vấn" lên cột Kết quả đối chiếu phiếu — KHÔNG đụng dữ liệu trường
-  async function _writeUncertainMeta(it, lan, uncertain) {
+    /*NP:P4-2*/ // ====== ĐÁNH GIÁ LẠI CẢ NHÓM: ghi qua ĐÚNG đường có sẵn (aiApplyRevert / applyFoundItem → updateSingleRowFields), có record để hoàn tác ======
+    const roleGroupKey = (x) => (window.ScanGroup && window.ScanGroup.groupKeyOf) ? window.ScanGroup.groupKeyOf(x) : ((x.dupOf || !x.bienSo) ? x.id : x.bienSo);   // dùng chung khoá nhóm của P2
+    const roleMembersOf = (it, all) => { const k = roleGroupKey(it); return all.filter(x => x.id !== it.id && roleGroupKey(x) === k); };
+    async function aiApplyRoleFill(it, lan, fills, collect, tagOverride) {
+      it.recheck = it.recheck || {}; it.recheck.uncertain = it.recheck.uncertain || {}; it.recheck.locked = it.recheck.locked || {}; it.recheck.changes = it.recheck.changes || [];
+      it.decisions = it.decisions || {}; it.source = it.source || {};
+      const todo = fills.filter(p => p.action === 'fill'), doubts = fills.filter(p => p.action === 'doubt'), out = { filled: 0, doubt: 0 };
+      if (!todo.length && !doubts.length) return out;
+      const v0 = computeView(it); if (!v0.found || !v0.row) return out;
+      const before = clone(it), now = Date.now();
+      doubts.forEach(p => {
+        it.recheck.uncertain[p.field] = { imageValue: String(p.value || ''), matchesScan: false, matchesSheet: false, confidence: 0, reason: 'Rà lại nhiều phiếu: ' + p.why, lan, at: now };
+        it.decisions[p.field] = 'later'; out.doubt++;
+      });
+      const keys = [];
+      todo.forEach(p => {
+        it.decisions[p.field] = 'apply'; it.source[p.field] = 'scan';
+        it.recheck.locked[p.field] = { by: 'ai', at: now, confidence: 100, lan };
+        delete it.recheck.uncertain[p.field];
+        it.recheck.changes.push({ field: p.field, from: '', to: p.value, n: lan, at: now, by: 'ai', role: 'nguoi_mua' });
+        keys.push(p.field); out.filled++;
+      });
+      it.recheck.lan = Math.max(Number(it.recheck.lan) || 0, lan); it.recheck.lastAt = now;
+      if (keys.length) {
+        if (typeof markFieldsChecked === 'function') markFieldsChecked(it, keys); else keys.forEach(k => { it.fieldChecked = it.fieldChecked || {}; it.fieldChecked[k] = true; });
+        const d = new Date(), p2 = n => String(n).padStart(2, '0');
+        const aiTag = tagOverride || `AI kiểm lần ${lan}: xác định đúng (${p2(d.getDate())}/${p2(d.getMonth() + 1)}/${d.getFullYear()})`;
+        await saveItem(it);   // lưu nhật ký/khoá TRƯỚC khi ghi Sheet (giống aiApplyCertain)
+        const v2 = computeView(it), ks = v2.fields.map(f => f.spec.key), rowId = v2.row._rowId;
+        const rowBefore = R.rowSnap ? R.rowSnap(v2.row, ks) : null;
+        await applyFoundItem(v2, keys, { aiTag });
+        const rowAfter = R.rowSnap ? R.rowSnap(v2.row, ks) : null;
+        const chg = { id: it.id, before, after: clone(it), rowId, rowBefore, rowAfter };
+        if (collect) collect.push(chg); else { try { if (typeof record === 'function') record(`AI kiểm lần ${lan} – điền Người sử dụng xe – ${it.bienSoRaw || 'xe'}`, [chg]); } catch (_) {} }
+      } else await saveItem(it);
+      if (doubts.length) await _writeUncertainMeta(it, lan, doubts.map(p => ({ key: p.field })));
+      return out;
+    }
+    // Đánh giá lại MỘT phiếu trong nhóm: (1) hoàn tác trường AI ghi sai theo vai trò → (2) điền AH–AK từ phiếu người mua. Cả hai đi qua đường ghi có sẵn.
+    /*NP:P4-7*/ // MỘT bước lịch sử / MỘT mục cho mỗi xe: stepHistory duyệt e.changes theo thứ tự nên 2 mục cùng xe sẽ hoàn tác SAI (chỉ về trạng thái sau bước 1)
+      async function aiRoleAuditItem(it, lan, members, collect) {
+        const loc = [], res = await aiRoleAuditItemCore(it, lan, members, loc);
+        if (loc.length) {
+          const a = loc[0], z = loc[loc.length - 1];
+          const chg = { id: it.id, before: a.before, after: z.after, rowId: a.rowId || z.rowId,
+            rowBefore: (a.rowBefore || z.rowBefore) ? Object.assign({}, z.rowBefore || {}, a.rowBefore || {}) : null,    // khoá của bước 1 thắng; bước 2 bổ sung các ô AH–AK
+            rowAfter: (a.rowAfter || z.rowAfter) ? Object.assign({}, a.rowAfter || {}, z.rowAfter || {}) : null };
+          if (collect) collect.push(chg); else { try { if (typeof record === 'function') record(`Đánh giá lại nhóm theo vai trò – ${it.bienSoRaw || 'xe'}`, [chg]); } catch (_) {} }
+        }
+        return res;
+      }
+      async function aiRoleAuditItemCore(it, lan, members, collect) {
+      const res = { reverted: 0, doubt: 0, filled: 0, handled: [] };
+      if (!window.ScanRole || !AiRoleAudit.changesOf(it).length) return res;
+      const v = computeView(it); if (!v.found || !v.row) return res;
+      const cache = new Map(), viewOf = (x) => { let w = cache.get(x.id); if (!w) { w = x.id === it.id ? v : computeView(x); cache.set(x.id, w); } return w; };
+      const getCurOf = (x, k) => _curSheet(viewOf(x), k);
+      const ctx = { groupHasBuyer: AiRoleAudit.hasBuyer(members, it, getCurOf) };
+      const act = AiRoleAudit.planRole(it, (k) => getCurOf(it, k), ctx).filter(p => p.action === 'revert' || p.action === 'doubt');
+      let tagRev = '';
+      if (act.length) {
+        const r1 = await aiApplyRevert(it, lan, act, collect);
+        res.reverted = r1.reverted; res.doubt += r1.doubt; act.forEach(p => res.handled.push(p.field));
+        const rv = act.filter(p => p.action === 'revert'); if (rv.length) tagRev = AiRevert.revertTag(lan, rv, new Date());   // lần ghi sau dùng LẠI đúng dấu này → ghi chú giữ đúng mẫu «hoàn tác kết quả lần n-1»
+      }
+      const fills = AiRoleAudit.planFill(it, computeView(it));
+      if (fills.some(p => p.action === 'fill' || p.action === 'doubt')) {
+        const r2 = await aiApplyRoleFill(it, lan, fills, collect, tagRev);
+        res.filled = r2.filled; res.doubt += r2.doubt; fills.filter(p => p.action !== 'skip').forEach(p => res.handled.push(p.field));
+      }
+      return res;
+    }
+    // Dùng trong aiApplyCertain (lần n ≥ 2): chỉ chạy khi mục có nhật ký thay đổi AI; nạp cả nhóm cùng biển để biết đã có phiếu người mua chưa
+    async function aiRolePassOne(it, lan, collect) {
+      if (!it || !it.bienSo || !window.ScanRole || !AiRoleAudit.changesOf(it).length) return { handled: [] };
+      const all = (await DB.dbGetAll(ST_ITEMS)).map(normItem);
+      return aiRoleAuditItem(it, lan, roleMembersOf(it, all), collect);
+    }
+    // Nút «🧾 Rà lại các xe nhiều phiếu»: thử khô → hỏi → chạy ngầm (nhường người dùng, lưu tiến độ) → MỘT bước hoàn tác chung
+    async function roleAuditRun(opts) {
+      opts = opts || {};
+      if (!window.ScanRole) { toast('Chưa có cơ chế vai trò phiếu (scan-review.js).', true); return null; }
+      if (window._aiAuditRunning || window._aiRecheckRunning) { toast('Đang có tiến trình AI khác chạy — thử lại sau.', true); return null; }
+      window._aiAuditRunning = true;
+      const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+      const getProg = async () => { try { return (typeof idbGet === 'function') ? ((await idbGet(ROLE_AUDIT_CFG.PROG_KEY)) || null) : null; } catch (_) { return null; } };
+      const setProg = async (p) => { if (opts.plates) return; try { if (typeof idbSet === 'function') await idbSet(ROLE_AUDIT_CFG.PROG_KEY, p); } catch (_) {} };
+      try {
+        const all = (await DB.dbGetAll(ST_ITEMS)).map(normItem);
+        const cache = new Map(), viewOf = (x) => { let v = cache.get(x.id); if (!v) { v = computeView(x); cache.set(x.id, v); } return v; };
+        const getCurOf = (x, k) => _curSheet(viewOf(x), k);
+        const groups = new Map();
+        all.forEach(x => { if (!x.bienSo || x.dupOf) return; const k = roleGroupKey(x); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(x); });
+        const cand = [];
+        groups.forEach(ms => {
+          if (new Set(ms.map(m => m.scanId)).size < 2) return; if (opts.plates && !opts.plates.has(String(ms[0].bienSo))) return;   /*NP:P4-8*/
+          ms.forEach(it => {
+            if (!AiRoleAudit.changesOf(it).length || !viewOf(it).found) return;
+            const members = ms.filter(m => m.id !== it.id), ctx = { groupHasBuyer: AiRoleAudit.hasBuyer(members, it, getCurOf) };
+            const pl = AiRoleAudit.planRole(it, (k) => getCurOf(it, k), ctx).filter(p => p.action === 'revert' || p.action === 'doubt');
+            if (pl.length) cand.push({ id: it.id, plan: pl });
+          });
+        });
+        const nRev = cand.filter(c => c.plan.some(p => p.action === 'revert')).length, nDoubt = cand.filter(c => c.plan.some(p => p.action === 'doubt')).length;
+        const summary = { items: cand.length, revertItems: nRev, doubtItems: nDoubt, groups: groups.size };
+        if (opts.dry) return summary;
+        if (!cand.length) { if (!opts.plates) toast('Không có xe nhiều phiếu nào cần sửa.'); await setProg(null); return summary; }
+        const okGo = (opts.confirm === false) || window.confirm(`Rà lại các xe nhiều phiếu (thử khô):\n• ${nRev} xe sẽ sửa (trả giá trị cũ về đúng cột, điền «Người sử dụng xe»)\n• ${nDoubt} xe nghi vấn để bạn xem\nChỉ hoàn tác thay đổi do AI; trường bạn đã sửa tay / khoá không bị đụng.\nChạy ngầm bây giờ? (Hoàn tác được bằng nút Hoàn tác ở màn So sánh)`);
+        if (!okGo) return summary;
+        let prog = opts.plates ? null : await getProg(); if (!prog || !Array.isArray(prog.doneIds)) prog = { startedAt: Date.now(), doneIds: [], total: cand.length };
+        prog.total = cand.length;
+        const collect = []; let done = 0, rev = 0, dbt = 0, fil = 0;
+        for (const row of cand) {
+          if (window._aiAuditAbort) { await setProg(prog); break; }
+          if (prog.doneIds.indexOf(row.id) >= 0) { done++; continue; }
+          while (S.isBusy && S.isBusy()) await sleep(1500);                         // nhường người dùng đang quét phiếu
+          const raw = await DB.dbGet(ST_ITEMS, row.id); if (!raw) continue;
+          const it = normItem(raw), lan = (Number(it.recheck.lan) || 0) + 1;
+          try { const r = await aiRoleAuditItem(it, lan, roleMembersOf(it, all), collect); rev += r.reverted; dbt += r.doubt; fil += r.filled; }
+          catch (e) { console.warn('[recheck] rà lại nhiều phiếu lỗi ở mục ' + row.id, e); }
+          prog.doneIds.push(row.id); done++; await setProg(prog);
+          if (done % 5 === 0) { try { const el = document.getElementById('rvFooterSummary'); if (el) el.textContent = `🧾 Rà lại xe nhiều phiếu: ${done}/${cand.length}…`; } catch (_) {} }
+          await sleep(40);
+        }
+        window._aiAuditAbort = false;
+        if (prog.doneIds.length >= cand.length) await setProg(null);
+        try { if (collect.length && typeof record === 'function') record(`Rà lại các xe nhiều phiếu (${collect.length} mục)`, collect); } catch (_) {}
+        await refreshReviewUi(true); refreshMainTable();
+        if (!opts.plates || rev || fil || dbt) toast(`Rà lại xe nhiều phiếu xong: hoàn tác ${rev} trường, điền ${fil} ô Người sử dụng, ${dbt} nghi vấn.`);
+        return Object.assign(summary, { reverted: rev, filled: fil, doubt: dbt });
+      } finally { window._aiAuditRunning = false; }
+    }
+    /*NP:P4-9*/ // scan-review.js (createItemsForScan) báo các biển vừa có thêm phiếu → gom 4 giây rồi đánh giá lại cả nhóm, im lặng, nhường người dùng
+      const _rolePlates = new Set(); let _roleT = 0;
+      async function _runRolePlates() {
+        _roleT = 0; if (!_rolePlates.size) return;
+        if (window._aiAuditRunning || window._aiRecheckRunning) { _roleT = setTimeout(_runRolePlates, 15000); return; }   // đang bận → thử lại sau
+        const plates = new Set(_rolePlates); _rolePlates.clear();
+        try { await roleAuditRun({ confirm: false, plates }); } catch (e) { console.warn('[recheck] đánh giá lại khi có phiếu mới lỗi:', e); }
+      }
+      function roleAuditPlates(plates) {
+        if (!ROLE_AUDIT_CFG.AUTO_ON_NEW_SCAN || !window.ScanRole) return;
+        (plates || []).forEach(p => { if (p) _rolePlates.add(String(p)); });
+        if (_roleT) clearTimeout(_roleT); _roleT = setTimeout(_runRolePlates, 4000);
+      }
+      /*NP:P4-2-END*/
+
+    async function _writeUncertainMeta(it, lan, uncertain) {
     const d = new Date(), p2 = n => String(n).padStart(2, '0');
     const tag = `AI kiểm lần ${lan}: còn nghi vấn (${p2(d.getDate())}/${p2(d.getMonth() + 1)}/${d.getFullYear()})`;
     // Cập nhật bộ nhớ trước — nếu lỗi Sheet thì dữ liệu local vẫn có (gỡ dấu AI cũ để không cộng dồn)
@@ -1200,7 +1439,9 @@
         _idbGetProg().then(pr => { if (pr && pr.lan) return resumeRecheck(); return recheckAllUnchecked(); }).catch(() => {});
       }, true);
     }
-    const btnRev = document.getElementById('btnRevertOldAi');   /*AI2:P3-6*/
+    const btnMulti = document.getElementById('btnAuditMulti');   /*NP:P4-5*/
+        if (btnMulti && !btnMulti._rvBound) { btnMulti._rvBound = true; btnMulti.addEventListener('click', (e) => { e.preventDefault(); roleAuditRun().catch(err => toast('Rà lại nhiều phiếu lỗi: ' + (err && err.message || err), true)); }); }
+        const btnRev = document.getElementById('btnRevertOldAi');   /*AI2:P3-6*/
     if (btnRev && !btnRev._rvBound) { btnRev._rvBound = true; btnRev.addEventListener('click', (e) => { e.preventDefault(); revertAuditRun().catch(err => toast('Rà lại lỗi: ' + (err && err.message || err), true)); }); }
     ensureManualObserver();
   }
@@ -1234,6 +1475,7 @@
     pause: pauseRecheck, resume: resumeRecheck, stopHard: stopRecheckHard, getProgress: getRecheckProgress,
     clearProgress: () => { _idbClearProg(); },
     auditOldAi: revertAuditRun, aiRevertPass, aiApplyRevert,   /*AI2:P3-6*/
+        auditMultiPhieu: roleAuditRun, auditPlates: roleAuditPlates, aiRoleAuditItem, aiRolePassOne, AiRoleAudit,   /*NP:P4-6*/
   };
   // Mở lại web: chạy tiếp tiến độ dang dở (nếu có) sau khi hệ thống ổn định, rồi kiểm tra định kỳ
   setTimeout(() => { resumeIfPending().catch(() => {}); }, 25000);

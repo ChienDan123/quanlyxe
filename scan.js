@@ -707,7 +707,8 @@ const ScanApp = (() => {
       cccd: { type: S },
       sdt: { type: S },
       ghiChuTay: { type: S },
-      chuPhieuLoai: { type: S, enum: ['ca_nhan', 'to_chuc'] },   /*NM:P3-1*/
+      diaChi: { type: S },   /*NP:P6-1*/
+            chuPhieuLoai: { type: S, enum: ['ca_nhan', 'to_chuc'] },   /*NM:P3-1*/
       daiDien: { type: 'OBJECT', properties: { ten: { type: S }, cccd: { type: S }, sdt: { type: S }, chucVu: { type: S } } },   /*NM:P3-1*/
       backHasContent: { type: 'BOOLEAN' },
       backNote: { type: S },
@@ -746,7 +747,7 @@ QUY TẮC:
 6. ghiChuTay: toàn bộ chữ viết tay/ghi chú thêm không thuộc ô in sẵn. Không có thì "".
 7. truongKhongRo: liệt kê tên trường (VD "cccd", "bienSo xe 2") mà chữ mờ/khó đọc, để con người kiểm tra lại.
 8. TUYỆT ĐỐI không bịa dữ liệu. Chỗ không có/không đọc được -> chuỗi rỗng (vd ô GCNĐKX trống thì để trống). Biển số trùng ở nhiều STT: vẫn trả RIÊNG từng STT, không gộp, không tự chọn.
-10. HƯỚNG ẢNH: huongMat1${hasBack ? ' / huongMat2' : ''} = số độ cần xoay ảnh THEO CHIỀU KIM ĐỒNG HỒ để chữ in đứng thẳng, đọc xuôi từ trái sang phải: 0 (ảnh đã đúng chiều), 90 (đầu phiếu đang nằm bên TRÁI ảnh), 180 (ảnh bị lộn ngược), 270 (đầu phiếu đang nằm bên PHẢI ảnh). Ảnh gần như trắng/không có chữ -> 0.${hasBack ? '' : ' Đặt huongMat2 = 0.'}
+10. HƯỚNG ẢNH: huongMat1${hasBack ? ' / huongMat2' : ''} = số độ cần xoay ảnh THEO CHIỀU KIM ĐỒNG HỒ để chữ in đứng thẳng, đọc xuôi từ trái sang phải: 0 (ảnh đã đúng chiều), 90 (đầu phiếu đang nằm bên TRÁI ảnh), 180 (ảnh bị lộn ngược), 270 (đầu phiếu đang nằm bên PHẢI ảnh). Ảnh gần như trắng/không có chữ -> 0.${hasBack ? '' : ' Đặt huongMat2 = 0.'}${'\n5b. diaChi: địa chỉ thường trú / nơi ở của CHỦ PHIẾU (người kê khai) ghi ở phần đầu phiếu, chép nguyên văn có dấu; không có hoặc không đọc được thì "".'}${/*NP:P6-2*/ ''}
 11. VÙNG XE: với mỗi xe, vungY0, vungX0, vungY1, vungX1 là khung chữ nhật bao TOÀN BỘ khối thông tin của xe đó trên ĐÚNG MẶT chứa xe đó (ghi số mặt vào trường page) (dòng biển số, tình trạng, tên trong ĐKX, tên người mua / sử dụng). Tọa độ chuẩn hóa 0–1000 so với cả ảnh của MẶT ĐÓ, gốc ở góc TRÊN-TRÁI (Y = chiều dọc, X = chiều ngang, Y0<Y1, X0<X1), tính theo ảnh đúng như được gửi. Các xe khác nhau phải có khung khác nhau, không chồng lên nhau.
 ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extraN > 1 ? '–MẶT ' + (2 + extraN) : ''}). Đọc thêm biển số/xe có trên các mặt phụ vào danhSachXe (vẫn không bịa). Với xe ở MẶT 3 trở đi: page = số mặt đó và vungY0/X0/Y1/X1 là khung trên CHÍNH mặt đó (KHÔNG đặt 0). Chỉ huongMat1/huongMat2 áp cho mặt 1/2. Nếu mặt 2 trở đi có chữ/chữ ký/ghi chú → backHasContent = true.\n` : ''}${hasBack
   ? `9. Có ${2 + extraN} ảnh: MẶT 1 (thông tin chính) và MẶT 2. backHasContent = true nếu mặt 2 có chữ/chữ ký/dấu/ghi chú đáng kể; = false nếu trống hoặc gần như trắng. Nếu true, tóm tắt ngắn vào backNote (VD "có chữ ký người kê khai"). Thông tin xe/chủ hộ vẫn lấy chủ yếu từ mặt 1.`
@@ -866,7 +867,7 @@ ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extra
     const doc = {
       docType, startPage: 1, endPage: 1,
       owner: { name: (j.chuHo || '').trim(), cccd: normalizeCccd(j.cccd), phone: normalizeCccd(j.sdt),
-        address: '', birth: '', issueDate: '', issuePlace: '', representative: '', orgName: '', mst: '' },
+        address: String(j.diaChi || '').trim() /*NP:P6-3*/, birth: '', issueDate: '', issuePlace: '', representative: '', orgName: '', mst: '' },
       declaredTotal: Number(j.declaredTotal) || 0,
       lastStt: Math.max(Number(j.lastStt) || 0, maxStt) || vehiclesDoc.length,   // STT lớn nhất, không phải số xe đếm được
       complete: true,
@@ -884,6 +885,7 @@ ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extra
       chuHo: (j.chuHo || '').trim(),
       cccd: normalizeCccd(j.cccd),
       sdt: normalizeCccd(j.sdt),
+            diaChi: String(j.diaChi || '').trim(),   /*NP:P6-4*/
       tinhTrang: xe.map(v => v.tinhTrang || 'khong_ro'),
       ghiChu: [j.ghiChuTay, j.backNote].filter(Boolean).join(' | '),
       backHasContent: !!j.backHasContent,

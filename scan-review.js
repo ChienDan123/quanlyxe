@@ -185,7 +185,7 @@ const ScanReview = (() => {
     // from = khóa trong scanData dùng làm giá trị mặc định (partyTen/partyCccd/partySdt do buildScanData tính theo quy tắc ĐKX);
     // legacy = khóa của mục tạo từ bản cũ (chưa có partyXxx) -> vẫn dùng được
     { k: 'ten', suffix: 'Ten', label: 'Họ tên', from: 'partyTen', legacy: 'chuXe' },
-    { k: 'diaChi', suffix: 'DiaChi', label: 'Địa chỉ', from: null },       // phiếu chưa đọc địa chỉ -> người dùng nhập tay
+    { k: 'diaChi', suffix: 'DiaChi', label: 'Địa chỉ', from: 'partyDiaChi' },   /*NP:P6-9*/
     { k: 'cccd', suffix: 'Cccd', label: 'Số CCCD', from: 'partyCccd', legacy: 'cccd' },
     { k: 'sdt', suffix: 'Sdt', label: 'Số điện thoại', from: 'partySdt', legacy: 'soDienThoai' },
   ];
@@ -255,6 +255,140 @@ const ScanReview = (() => {
   const PARTY_ALL_SPECS = USER_SPECS.concat(BUYER_SPECS);
   const PARTY_BY_KEY = Object.fromEntries(PARTY_ALL_SPECS.map(sp => [sp.key, sp]));
   const buyerMode = (it) => !!it && it.partyRole === 'buyer';
+    /*NP:P3-1*/ // VAI TRÒ TỪNG PHIẾU: MỘT NƠI quyết định. Muốn đổi ngưỡng / mã trạng thái thì sửa ROLE_CFG, ROLE_CODES, ROLE_LABELS_BY_STATUS ngay dưới.
+    const ROLE = { OLD: 'chu_cu', BUYER: 'nguoi_mua', CUR: 'chu_hien_tai', UNK: 'chua_ro' };
+    const ROLE_LABEL = { chu_cu: 'Chủ cũ (đã bán)', nguoi_mua: 'Người mua/đang sử dụng', chu_hien_tai: 'Chủ hiện tại (vẫn dùng)', chua_ro: 'Chưa rõ' };
+    const ROLE_CFG = { confExact: 95, confNear: 75, confCccd: 98, confDiff: 85, minConf: 70, minNameLen: 4, levMax: 2, levMinLen: 8 };
+    const ROLE_CODES = {
+      sold: ['ban_chua_sang_ten', 'da_ban_chua_sang_ten', 'ban_khong_ro', 'ban_khong_ro_nguoi_su_dung', 'ban_da_biet_nguoi_mua', 'mat', 'mat_cap'],
+      active: ['con_su_dung', 'dang_hoat_dong'],
+      bought: ['mua_chua_sang_ten'],
+    };
+    const ROLE_LABELS_BY_STATUS = { sold: ['Đã bán chưa sang tên', 'Bán không rõ người sử dụng', 'Mất cắp'], active: ['Còn sử dụng'] };
+    const ROLE_NOTE_TXT = { chu_cu: 'chủ cũ, đã bán chưa sang tên', nguoi_mua: 'đang sử dụng theo phiếu', chu_hien_tai: 'chủ hiện tại, vẫn sử dụng' };
+    const rolePlain = (s) => String(s == null ? '' : s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/gi, 'd').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    // Tình trạng đọc được trên phiếu → 'sold' | 'active' | 'bought' | '' (chữ trên phiếu thắng mã Gemini, giống mapStatusToOption)
+    function roleStatusKind(it) {
+      const sd = (it && it.scanData) || {};
+      const raw = String(sd.statusRaw || sd.tinhTrangGoc || '').trim();
+      if (raw) {
+        const t = _normStatusText(raw);
+        if (/\bmua\b/.test(t) && /chua sang ten/.test(t)) return 'bought';
+        const cn = canonicalStatus(raw);
+        if (cn && ROLE_LABELS_BY_STATUS.sold.includes(cn)) return 'sold';
+        if (cn && ROLE_LABELS_BY_STATUS.active.includes(cn)) return 'active';
+      }
+      const code = String(sd.statusCode || sd.tinhTrangCode || '').trim();
+      if (ROLE_CODES.sold.includes(code)) return 'sold';
+      if (ROLE_CODES.active.includes(code)) return 'active';
+      if (ROLE_CODES.bought.includes(code)) return 'bought';
+      return '';
+    }
+    // Người kê khai ↔ chủ xe trên Sheet: { rel: 'same'|'diff'|'unknown', conf, why }
+    function roleNameRel(it, row) {
+      const sd = it.scanData || {};
+      const decl = stripDead(String(sd.chuPhieu || sd.chuXe || '')), own = stripDead(String((row && row.chuXe) || ''));
+      const c1 = String(sd.cccd || sd.partyCccd || '').trim(), c2 = String((row && row.cccd) || '').trim();
+      if (c1 && c2 && typeof cccdSameLZ === 'function' && cccdSameLZ(c1, c2)) return { rel: 'same', conf: ROLE_CFG.confCccd, why: 'CCCD người kê khai trùng chủ xe trên Sheet' };
+      const strip = (s) => (typeof stripNameSuffix === 'function' ? stripNameSuffix(s) : s);
+      const a = rolePlain(strip(decl)), b = rolePlain(strip(own));
+      if (a.length < ROLE_CFG.minNameLen || b.length < ROLE_CFG.minNameLen) return { rel: 'unknown', conf: 0, why: 'tên người kê khai hoặc chủ xe trên Sheet trống / đọc mờ' };
+      if (a === b) return { rel: 'same', conf: ROLE_CFG.confExact, why: 'tên người kê khai trùng chủ xe trên Sheet' };
+      if (typeof isFuzzyNameMatch === 'function' && isFuzzyNameMatch(strip(decl), strip(own))) return { rel: 'same', conf: ROLE_CFG.confNear, why: 'tên người kê khai gần đúng chủ xe trên Sheet' };
+      if (a.length >= ROLE_CFG.levMinLen && b.length >= ROLE_CFG.levMinLen && typeof levenshtein === 'function' && levenshtein(a, b) <= ROLE_CFG.levMax) return { rel: 'same', conf: ROLE_CFG.confNear, why: 'tên người kê khai gần đúng chủ xe trên Sheet (lệch ≤ ' + ROLE_CFG.levMax + ' ký tự)' };
+      return { rel: 'diff', conf: ROLE_CFG.confDiff, why: 'tên người kê khai KHÁC chủ xe trên Sheet' };
+    }
+    // MỘT hàm duy nhất quyết định vai trò (hiển thị, so sánh, áp dụng, ghi chú, lọc đều dùng qua effRole)
+    function decideRole(it, row) {
+      const U = (why) => ({ role: ROLE.UNK, why, conf: 0 });
+      if (!row) return U('xe chưa có trong Sheet — chưa có chủ xe để đối chiếu');
+      const nm = roleNameRel(it, row), kind = roleStatusKind(it);
+      if (nm.rel === 'unknown') return U(nm.why);
+      if (nm.conf < ROLE_CFG.minConf) return U('độ tin cậy thấp (' + nm.conf + ')');
+      if (!kind) return U('chưa đọc được tình trạng phương tiện trên phiếu');
+      if (nm.rel === 'same') {
+        if (kind === 'sold') return { role: ROLE.OLD, why: nm.why + ' + tình trạng «đã bán»', conf: nm.conf };
+        if (kind === 'active') return { role: ROLE.CUR, why: nm.why + ' + tình trạng «đang hoạt động»', conf: nm.conf };
+        return U('mâu thuẫn: người kê khai là chủ xe nhưng ghi «mua chưa sang tên»');
+      }
+      if (kind === 'active' || kind === 'bought') return { role: ROLE.BUYER, why: nm.why + ' + tình trạng «' + (kind === 'bought' ? 'mua chưa sang tên' : 'đang hoạt động') + '»', conf: nm.conf };
+      return U('mâu thuẫn: người khác với chủ xe nhưng ghi «đã bán»');
+    }
+    const _roleMemo = new WeakMap();
+    function roleInfo(it) {
+      if (!it) return { role: '', why: '', conf: 0, by: '' };
+      if (it.roleBy === 'user' && it.role) return { role: it.role, why: it.roleWhy || 'Người dùng chọn', conf: 100, by: 'user' };   // vai trò người dùng chọn: KHOÁ, AI không đổi lại
+      const row = (it.bienSo ? (dsIndex().get(it.bienSo) || []) : [])[0] || null, sd = it.scanData || {};
+      const sig = [row && row.chuXe, row && row.cccd, sd.chuPhieu, sd.chuXe, sd.cccd, sd.partyCccd, sd.statusRaw, sd.tinhTrangGoc, sd.statusCode, sd.tinhTrangCode].join('\u0001');
+      const m = _roleMemo.get(it); if (m && m.sig === sig) return m.res;
+      const r = decideRole(it, row), res = { role: r.role, why: r.why, conf: r.conf, by: 'ai' };
+      _roleMemo.set(it, { sig, res });
+      return res;
+    }
+    const effRole = (it) => roleInfo(it).role;
+    function syncRole(it) {   // lưu kết quả gợi ý của AI vào mục (it.role / roleBy / roleWhy / roleConf); KHÔNG đụng vai trò người dùng chọn
+      if (!it || it.roleBy === 'user') return;
+      const r = roleInfo(it);
+      if (it.role !== r.role || it.roleWhy !== r.why || it.roleConf !== r.conf) { it.role = r.role; it.roleBy = 'ai'; it.roleWhy = r.why; it.roleConf = r.conf; }
+    }
+    const roleMovesOwner = (it) => !!it && !it.partyRole && !it.userSkip && effRole(it) === ROLE.BUYER;   // phiếu người mua: Chủ xe / CCCD / SĐT không so với Sheet
+    function roleBuyerDefault(it, f) {   // phiếu người mua tự khai: người kê khai chính là «Người sử dụng xe»
+      if (effRole(it) !== ROLE.BUYER) return '';
+      const sd = it.scanData || {};
+      return f.k === 'ten' ? String(sd.chuPhieu || sd.chuXe || '') : (f.k === 'cccd' ? String(sd.cccd || '') : (f.k === 'sdt' ? String(sd.soDienThoai || '') : (f.k === 'diaChi' ? String(sd.diaChiChuPhieu || '') : '')));   /*NP:P6-10*/
+    }
+    function groupHasBuyer(it) {   // nhóm đã có phiếu người mua xác định được người mua?
+      return groupMembers(it).some(x => x.id !== it.id && x.scanId !== it.scanId && effRole(x) === ROLE.BUYER && !!String(partyValue(x, PARTY_FIELDS[0]) || '').trim());
+    }
+    function roleAdjustStatus(it, s) {   // «Trạng thái xe» theo vai trò
+      const r = effRole(it);
+      if (r === ROLE.BUYER) return '';   // phiếu người mua KHÔNG ghi đè trạng thái do chủ cũ khai
+      if (r === ROLE.OLD && s === 'Bán không rõ người sử dụng' && groupHasBuyer(it)) return 'Đã bán chưa sang tên';
+      return s;
+    }
+    function roleNoteText(it) {   // ghi chú nêu đủ các phiếu: ngày, người khai, vai trò
+      const r = effRole(it);
+      if (r !== ROLE.OLD && r !== ROLE.BUYER && r !== ROLE.CUR) return '';
+      const known = groupMembers(it).filter(x => [ROLE.OLD, ROLE.BUYER, ROLE.CUR].includes(effRole(x)));
+      if (r !== ROLE.BUYER && known.length < 2) return '';
+      const p2 = (n) => String(n).padStart(2, '0'), clean = (s) => String(s || '').replace(/[|;]+/g, ' ').replace(/\s+/g, ' ').trim();
+      return '👥Vai trò phiếu: ' + known.map((x) => {
+        const d = x.createdAt ? new Date(x.createdAt) : null, sd = x.scanData || {};
+        return 'phiếu ' + (d ? p2(d.getDate()) + '/' + p2(d.getMonth() + 1) : '?') + ' (' + (clean(sd.chuPhieu || sd.chuXe) || '?') + '): ' + ROLE_NOTE_TXT[effRole(x)];
+      }).join('; ');
+    }
+    function withRoleNote(note, text) {   // chạy lại không nhân đôi
+      const base = String(note || '').trim(), re = /👥Vai trò phiếu: (?:(?! · AI kiểm lần)[^|])*/;   /*NP:P5-2*/
+      if (text && base.split(' | ').some(p => p.trim() === String(text).trim())) return base;   /*NP:P3-9*/ // đã có đúng đoạn này → giữ nguyên
+            if (re.test(base)) return base.replace(re, (mm) => text + (/\s$/.test(mm) ? ' ' : '')).trim();   /*NP:P5-2*/
+      return (base ? base + ' | ' : '') + text;
+    }
+    function roleSelectHtml(m) {   // menu vai trò ngay cạnh nút «Phiếu k»
+      const info = roleInfo(m), byUser = m.roleBy === 'user' && !!m.role, id = escapeHtml(m.id);
+      const auto = '↻ Tự động: ' + (ROLE_LABEL[info.role] || 'Chưa rõ') + (info.role && !byUser ? ' (' + info.conf + '%)' : '');
+      const opts = [['', auto]].concat(Object.keys(ROLE_LABEL).map(k => [k, ROLE_LABEL[k]]));
+      return `<select class="row-inline-select" data-act="role-set" data-id="${id}" title="${escapeHtml((byUser ? '🔒 Bạn đã chọn — AI không đổi lại. ' : 'AI gợi ý: ') + (info.why || ''))}">`
+        + opts.map(([k, l]) => `<option value="${k}" ${(byUser ? m.role : '') === k ? 'selected' : ''}>${escapeHtml(l)}</option>`).join('') + '</select>';
+    }
+    function roleResetDecisions(it) {   // đổi vai trò → quyết định điền lại theo vai trò mới (trừ trường người dùng đã xác nhận / khoá)
+      const lock = (it.recheck && it.recheck.locked) || {};
+      ['chuXe', 'cccd', 'soDienThoai', 'trangThaiXe'].concat(partyKeys('user')).forEach(k => {
+        if ((lock[k] && lock[k].by === 'user') || (it.fieldChecked && it.fieldChecked[k])) return;
+        delete it.decisions[k]; delete it.source[k];
+      });
+    }
+    async function onRoleSet(it, val) {
+      await track(it, 'Đổi vai trò phiếu', async () => {
+        if (val && ROLE_LABEL[val]) { it.role = val; it.roleBy = 'user'; it.roleWhy = 'Người dùng chọn'; it.roleConf = 100; }
+        else { it.role = ''; it.roleBy = ''; it.roleWhy = ''; it.roleConf = 0; }
+        roleResetDecisions(it);
+        cleanPartySpecs(it);
+        await persistEdit(it);
+      });
+      renderReview();
+    }
+    window.ScanRole = { ROLE, ROLE_LABEL, ROLE_CFG, decideRole, roleInfo, effRole, roleStatusKind, roleAdjustStatus, roleNoteText, withRoleNote, roleSelectHtml, groupHasBuyer };   // cho scan-recheck.js (P4) dùng chung
+  /*NP:P3-1-END*/
   // TRƯỜNG THÔNG TIN MỚI (it.customFields) cũng thành 1 dòng đối chiếu: giá trị nhập (bên phiếu) ↔ giá trị hiện có trên Sheet
   const customSpecOf = (cf) => ({ key: cf.key, label: cf.name, cmp: cmpPlainText, custom: true, cfid: cf.id });
   const customSpecs = (it) => ((it && it.customFields) || []).map(customSpecOf);
@@ -269,7 +403,7 @@ const ScanReview = (() => {
   };
   // Có đưa «Người sử dụng xe» vào bảng đối chiếu không? — chọn tay vai trò «Người sử dụng xe», hoặc (tự động) phiếu có dòng người mua / sử dụng
   // và người dùng chưa chọn «Không có người sử dụng». Vai trò «Người mua» vẫn dùng khung cũ.
-  const userMode = (it) => !!it && (it.partyRole === 'user' || (!it.partyRole && !it.userSkip && !!String((it.scanData || {}).nguoiDung || '').trim()));
+  const userMode = (it) => !!it && (it.partyRole === 'user' || (!it.partyRole && !it.userSkip && (!!String((it.scanData || {}).nguoiDung || '').trim() || effRole(it) === ROLE.BUYER /*NP:P3-3*/)));
   // Danh sách trường của 1 xe: 4 trường Người sử dụng chèn ngay sau Chủ xe / CCCD / SĐT cho dễ nhìn
   const specsFor = (it) => {
     const party = userMode(it) ? USER_SPECS : (buyerMode(it) ? BUYER_SPECS : []);     // vai trò nào được chọn → có ngay 4 dòng đối chiếu của vai trò đó
@@ -294,11 +428,12 @@ const ScanReview = (() => {
   }
   window.resolveUserColumns = resolveUserColumns;
   // Giá trị đang định ghi cho 1 ô của người mua / người sử dụng: ưu tiên chỗ người dùng đã sửa, không thì lấy từ phiếu
-  const partyDefault = (it, f) => !f.from ? '' : (f.from in it.scanData ? (it.scanData[f.from] || '') : (f.legacy ? (it.scanData[f.legacy] || '') : ''));
+  const partyDefaultBase = (it, f) => !f.from ? '' : (f.from in it.scanData ? (it.scanData[f.from] || '') : (f.legacy ? (it.scanData[f.legacy] || '') : ''));
   // Khóa «chủ xe» ↔ trường người mua / sử dụng tương ứng
   const OWNER_TO_PARTY = { chuXe: 'ten', cccd: 'cccd', soDienThoai: 'sdt' };
   // Trường chủ xe này đã bị chuyển sang người mua / sử dụng chưa? (partyMoved null + có vai trò = mục cũ: chuyển cả 3)
-  const ownerMoved = (it, key) => !!it && !!it.partyRole && PARTY_OWNER_KEYS.includes(key) && (!it.partyMoved || it.partyMoved.includes(key));
+  const partyDefault = (it, f) => { const b = partyDefaultBase(it, f); return (b || !f.from) ? b : roleBuyerDefault(it, f); };   /*NP:P3-3*/ // phiếu người mua tự khai: mặc định lấy người kê khai
+    const ownerMoved = (it, key) => !!it && PARTY_OWNER_KEYS.includes(key) && ((!!it.partyRole && (!it.partyMoved || it.partyMoved.includes(key))) || roleMovesOwner(it));   /*NP:P3-3*/ // vai trò «người mua» cũng chuyển Chủ xe / CCCD / SĐT khỏi so sánh với Sheet
   const partyValue = (it, f) => String((it.partyEdits && f.k in it.partyEdits) ? it.partyEdits[f.k] : partyDefault(it, f)).trim();
 
   /* ---- QUY TẮC ĐỌC PHIẾU (chủ phiếu ≠ chủ phương tiện) ----
@@ -334,6 +469,7 @@ const ScanReview = (() => {
     const exCccd = exS.cccd || (exS.owner && exS.owner.cccd) || '';
     const exSdt = exS.sdt || (exS.owner && exS.owner.phone) || '';
     const exLoai = exS.loaiPhieu || (exS.docType === 'cam_ket' ? 'ban_cam_ket' : '');
+        const exDiaChi = String(exS.diaChi || (exS.owner && exS.owner.address) || '').trim();   /*NP:P6-7*/
     return {
       chuXe: ownerName,
       cccd: holderIsOwner ? (pickStr(vs, ['cccd']) || exCccd || '') : '',
@@ -341,6 +477,7 @@ const ScanReview = (() => {
       chuPhieu, tenDKX, nguoiDung, ownerFromHead: !tenDKX,
       partyTen: nguoiDung || (holderIsOwner ? '' : chuPhieu),
       partyCccd: holderIsOwner ? '' : (exCccd || ''), partySdt: holderIsOwner ? '' : (exSdt || ''),
+            partyDiaChi: holderIsOwner ? '' : exDiaChi, diaChiChuPhieu: exDiaChi,   /*NP:P6-8*/
       ghiChu: notes.join('; '),
       tinhTrangCamKet: (exLoai === 'ban_cam_ket' && exS.backHasContent) ? 'Đã ký cam kết' : '',
       tinhTrangCode: code, tinhTrangLabel: label,
@@ -372,7 +509,7 @@ const ScanReview = (() => {
         const vehicles = Array.isArray(doc && doc.vehicles) ? doc.vehicles : [];
         const owner = (doc && doc.owner) || {};
         const ctx = {
-          chuHo: owner.name || '', cccd: owner.cccd || '', sdt: owner.phone || '',
+          chuHo: owner.name || '', cccd: owner.cccd || '', sdt: owner.phone || '', diaChi: owner.address || '',   /*NP:P6-5*/
           loaiPhieu: doc && doc.docType === 'cam_ket' ? 'ban_cam_ket' : (doc && doc.docType === 'danh_sach' ? 'phieu_thu_thap' : 'phieu_thu_thap'),
           backHasContent: !!ex.backHasContent,
           ghiChu: ex.ghiChu || '',
@@ -395,7 +532,7 @@ const ScanReview = (() => {
     return vehicles.map((v, i) => ({
       v, doc: ex, docIdx: 0,
       ctx: {
-        chuHo: ex.chuHo || '', cccd: ex.cccd || '', sdt: ex.sdt || '',
+        chuHo: ex.chuHo || '', cccd: ex.cccd || '', sdt: ex.sdt || '', diaChi: ex.diaChi || '',   /*NP:P6-6*/
         loaiPhieu: ex.loaiPhieu || '',
         backHasContent: !!ex.backHasContent,
         ghiChu: ex.ghiChu || '',
@@ -496,6 +633,7 @@ const ScanReview = (() => {
       touched.push(plate);
     }
     for (const p of touched) await recomputeLink(p);
+        try { if (window.ScanRecheck && ScanRecheck.auditPlates) ScanRecheck.auditPlates(touched.filter(Boolean)); } catch (_) {}   /*NP:P4-9*/ // có thêm phiếu cho biển này → đánh giá lại cả nhóm (im lặng; tắt bằng ROLE_AUDIT_CFG.AUTO_ON_NEW_SCAN)
     if (touched.length) refreshMainTable();
   }
 
@@ -602,7 +740,8 @@ const ScanReview = (() => {
     it.partyRole = it.partyRole || ''; it.partyEdits = it.partyEdits || {}; it.partyDoneAt = it.partyDoneAt || null;   // người mua / người sử dụng
     // Các trường «chủ xe» (chuXe/cccd/soDienThoai) đã được CHUYỂN sang Người mua / Người sử dụng. null = mục cũ (chọn vai trò cho cả xe → coi như chuyển hết)
     it.partyMoved = Array.isArray(it.partyMoved) ? it.partyMoved : null;
-    it.userSkip = !!it.userSkip;   // true = người dùng chọn «Không có người sử dụng» (tắt tự động đưa vào bảng đối chiếu)
+    it.userSkip = !!it.userSkip;
+        it.role = it.role || ''; it.roleBy = it.role ? (it.roleBy || 'ai') : ''; it.roleWhy = it.roleWhy || ''; it.roleConf = Number(it.roleConf) || 0;   /*NP:P3-2*/
     it.customFields = Array.isArray(it.customFields) ? it.customFields : [];   // trường thông tin mới do người dùng thêm: [{id, key, name, value, doneAt}]
     // AI recheck state: uncertain = trường nghi vấn; locked = trường người dùng đã xác nhận, AI tuyệt đối không đọc lại
     it.recheck = it.recheck || {};
@@ -738,7 +877,8 @@ const ScanReview = (() => {
   }
   window.ScanStatusSelfTest = statusSelfTest;
   window.ScanStatusApi = { canonicalStatus, normText: _normStatusText, matchStatus };   /*NM:R3-1*/ // cho scan-compare.js dùng chung bảng STATUS_MAP
-  function scanStatus(it) {
+  function scanStatus(it) { /*NP:P3-5*/ const _s = scanStatusBase(it); return roleAdjustStatus(it, _s); }   // trạng thái theo vai trò phiếu
+    function scanStatusBase(it) {
     /*QP:Q1-2*/
     const d = it.scanData || {};
     const goc = String(d.statusRaw || d.tinhTrangGoc || '').trim();
@@ -901,7 +1041,8 @@ const ScanReview = (() => {
     normItem(it);
     const rows = it.bienSo ? (dsIndex().get(it.bienSo) || []) : [];
     const row = rows[0] || null;
-    const v = { it, row, rowCount: rows.length, found: !!row, fields: [], actionable: 0, later: 0 };
+    syncRole(it);   /*NP:P3-4*/ // lưu gợi ý vai trò (nếu người dùng chưa khoá)
+        const v = { it, row, rowCount: rows.length, found: !!row, fields: [], actionable: 0, later: 0 };
     if (!row) {   // PHIẾU LẠ: vẫn dựng đủ các trường để người dùng xem / sửa / tick kiểm ảnh như phiếu đã khớp (bên Sheet để trống)
       v.fields = specsFor(it).map(spec => ({ spec, scanVal: scanValue(it, spec.key), dsVal: '', state: 'orphan', note: '', decision: null,
         writeVal: undefined, srcSel: null, edited: spec.key in it.edits, sheetEdit: null, checked: !!it.fieldChecked[spec.key] }));
@@ -1047,6 +1188,7 @@ const ScanReview = (() => {
       && !(isCccdKey(f.spec.key) && cccdSameLZ(f.dsVal, f.writeVal)))   // CCCD chỉ khác số 0 đầu: không ghi «Trước cập nhật»
       .map(f => ({ label: TAG_LABEL[f.spec.key] || f.spec.label, old: f.dsVal }));
     if (olds.length) toWrite.ghiChu = withOldValues(('ghiChu' in toWrite) ? toWrite.ghiChu : row.ghiChu, olds);
+        { /*NP:P3-6*/ const rn = roleNoteText(it); if (rn && wrote.length) toWrite.ghiChu = withRoleNote(('ghiChu' in toWrite) ? toWrite.ghiChu : row.ghiChu, rn); }   // ghi chú nêu đủ phiếu / ngày / người khai / vai trò
     // Còn trường chưa giải quyết? ('later' hoặc đã chọn ghi nhưng chưa áp dụng vì chỉ áp dụng 1 phần)
     const unresolved = v.fields.filter(f => !f.spec.meta && (f.decision === 'later' || (willWrite(f) && !wrote.includes(f.spec.key))));
     it.review = unresolved.length ? 'chua_kiem' : 'da_kiem';
@@ -1899,12 +2041,12 @@ const ScanReview = (() => {
       [...names].sort((a, b) => a.localeCompare(b, 'vi')).map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('');
     sel.value = R.checker;
   }
-  function passesFilter(v) {
+  function passesFilter(v, only) {   /*NP:P2-2*/ // only: 'ai' = chỉ người kiểm + bộ lọc AI · 'main' = chỉ người kiểm + bộ lọc chính · bỏ trống = đủ cả (như cũ)
     if (!passesChecker(v)) return false;
     // Bộ lọc AI: CHỈ áp khi #rvAvFilter khác 'all' (khi 'all' = KHÔNG lọc gì thêm — tập kết quả = đúng bộ lọc chính)
     const avEl = document.getElementById('rvAvFilter');
     const avMode = avEl ? String(avEl.value || 'all') : 'all';
-    if (avMode && avMode !== 'all') {
+    if (only !== 'main' && avMode && avMode !== 'all') {   /*NP:P2-2*/
       const cls = aiClass(v.it);
       switch (avMode) {
         case 'uncertain':      if (cls !== 'nghi_van') return false; break;
@@ -1920,7 +2062,8 @@ const ScanReview = (() => {
         default: /* mode lạ: bỏ qua, không lọc thêm */ break;
       }
     }
-    const cat = viewCategory(v), it = v.it;
+    if (only === 'ai') return true;   /*NP:P2-2*/
+        const cat = viewCategory(v), it = v.it;
     switch (R.filter) {
       case 'later': return hasLater(v);                                   // có trường «Để kiểm sau»
       case 'pending': return !it.done || it.dirty;                        // chưa áp dụng / còn chờ ghi
@@ -2627,7 +2770,7 @@ const ScanReview = (() => {
           <button type="button" class="btn btn-secondary btn-sm" data-act="apply-one" data-id="${escapeHtml(it.id)}" ${!state.rawData.length ? 'disabled' : ''}>✅ Áp dụng xe này</button>
         </span>
       </div>
-      <div class="rv-quick">${quickBarHtml(it, v.found)}</div>
+      ${groupBarHtml(it)}<div class="rv-quick">${quickBarHtml(it, v.found)}</div>
       ${slotHtml(it)}
       ${partyHtml(v)}
       ${customHtml(v)}
@@ -2640,28 +2783,91 @@ const ScanReview = (() => {
   function renderStats(views) {
     const cnt = { match: 0, diff: 0, orphan: 0, da: 0, chua: 0, img: 0, later: 0, noChecker: 0 };
     const aiCnt = { chua_kiem_lai: 0, dung: 0, da_ghi: 0, nghi_van: 0, loi: 0, khoa_thu_cong: 0 };
-    views.forEach(v => { if (hasLater(v)) cnt.later++; if (!checkerOf(v)) cnt.noChecker++; cnt[viewCategory(v)]++; if (v.it.review === 'da_kiem') cnt.da++; else cnt.chua++; if (v.it.imgChecked) cnt.img++; aiCnt[aiClass(v.it)]++; });
+    const gs = buildGroups(views);   /*NP:P2-6*/ // một xe = một mục: không đếm trùng phiếu
+        gs.forEach(g => { const v = g.rep; if (g.views.some(hasLater)) cnt.later++; if (!checkerOf(v)) cnt.noChecker++; cnt[viewCategory(v)]++; if (g.views.every(x => x.it.review === 'da_kiem')) cnt.da++; else cnt.chua++; if (g.views.every(x => x.it.imgChecked)) cnt.img++; aiCnt[aiClass(g.leadAi.it)]++; });
     const slotMissingScans = new Set(views.filter(v => !slotInfo(v.it.scanId).complete).map(v => v.it.scanId)).size;
     const withScan = new Set(R.items.filter(i => i.bienSo && dsIndex().has(i.bienSo)).map(i => i.bienSo));
     const dsNoScan = (state.rawData || []).filter(r => !withScan.has(norm(r.bienSo))).length;
-    $('#rvStats').innerHTML = `<b>${views.length}</b> xe trên phiếu · khớp hoàn toàn <b>${cnt.match}</b> · có khác biệt <b>${cnt.diff}</b> · phiếu lạ <b class="${cnt.orphan ? 'scan-warn' : ''}">${cnt.orphan}</b> · đã kiểm <b>${cnt.da}</b> · chưa kiểm <b>${cnt.chua}</b> · 🖼 đã kiểm với ảnh <b>${cnt.img}/${views.length}</b> · 🕓 để kiểm sau <b>${cnt.later}</b> · chưa có người kiểm <b class="${cnt.noChecker ? 'scan-warn' : ''}">${cnt.noChecker}</b> · ⚠ phiếu thiếu xe <b class="${slotMissingScans ? 'scan-warn' : ''}">${slotMissingScans}</b> · DS chưa có phiếu <b>${dsNoScan}</b>`
+    $('#rvStats').innerHTML = `<b>${gs.length}</b> xe trên phiếu · khớp hoàn toàn <b>${cnt.match}</b> · có khác biệt <b>${cnt.diff}</b> · phiếu lạ <b class="${cnt.orphan ? 'scan-warn' : ''}">${cnt.orphan}</b> · đã kiểm <b>${cnt.da}</b> · chưa kiểm <b>${cnt.chua}</b> · 🖼 đã kiểm với ảnh <b>${cnt.img}/${gs.length}</b> · 🕓 để kiểm sau <b>${cnt.later}</b> · chưa có người kiểm <b class="${cnt.noChecker ? 'scan-warn' : ''}">${cnt.noChecker}</b> · ⚠ phiếu thiếu xe <b class="${slotMissingScans ? 'scan-warn' : ''}">${slotMissingScans}</b> · DS chưa có phiếu <b>${dsNoScan}</b>`
       + `<br>🤖 AI: chưa kiểm lại <b>${aiCnt.chua_kiem_lai}</b> · chắc chắn đúng <b>${aiCnt.dung}</b> · đã ghi <b>${aiCnt.da_ghi}</b> · còn nghi vấn <b class="${aiCnt.nghi_van ? 'scan-warn' : ''}">${aiCnt.nghi_van}</b> · lỗi <b class="${aiCnt.loi ? 'scan-warn' : ''}">${aiCnt.loi}</b> · khoá thủ công <b>${aiCnt.khoa_thu_cong}</b>`;
-    renderAvFilterOptions(views);
+    renderAvFilterOptions(gs.map(g => ({ it: g.leadAi.it })));   /*NP:P2-6*/ // số trong ô lọc 🤖 AI cũng đếm theo nhóm, dùng đúng aiClass
+        { const st = { pending: 0, doubt: 0, applied: 0 }; gs.forEach(g => { st[groupStatus(g)]++; }); const multi = gs.filter(g => g.views.length > 1).length;
+          $('#rvStats').insertAdjacentHTML('beforeend', `<br>🧾 Theo xe: chờ áp dụng <b>${st.pending}</b> · nghi vấn <b class="${st.doubt ? 'scan-warn' : ''}">${st.doubt}</b> · đã áp dụng <b>${st.applied}</b> · xe có nhiều phiếu <b>${multi}</b>`); }
   }
 
-  function renderReview() {
+  /*NP:P2-1*/ // GOM NHÓM THEO BIỂN SỐ: lớp trình bày. Mục (it) vẫn theo từng phiếu (scanId + biển số) nên áp dụng / hoàn tác / đồng bộ không đổi.
+    const GROUP_EVERY_FILTERS = ['applied', 'match', 'da_kiem', 'img_da'];   // bộ lọc đòi MỌI phiếu của xe cùng thoả; bộ lọc khác chỉ cần 1 phiếu
+    const AI_RANK = ['nghi_van', 'loi', 'khoa_thu_cong', 'da_ghi', 'dung', 'chua_kiem_lai'];   // mức khẩn của nhóm (đầu danh sách = khẩn nhất)
+    if (!R.groupSel) R.groupSel = new Map();   // khoá nhóm -> id mục (phiếu) đang xem
+    const groupKeyOf = (it) => (it && it.bienSo && !it.dupOf) ? it.bienSo : (it ? it.id : '');
+    const isPendingItem = (it) => !it.done || !!it.dirty;
+    const _byCreated = (a, b) => (a.createdAt || 0) - (b.createdAt || 0) || (a.id < b.id ? -1 : 1);
+    // Các mục (phiếu) cùng nhóm với it, theo thứ tự quét (đọc mới từ R.items nên không bị cũ)
+    function groupMembers(it) {
+      if (!it) return [];
+      if (!it.bienSo || it.dupOf) return [it];
+      return (R.items || []).filter(x => x.bienSo === it.bienSo && !x.dupOf).sort(_byCreated);
+    }
+    // views: computeView của mọi mục. Trả mảng nhóm {key, views, rep (phiếu cần xử lý đầu tiên), shown (phiếu đang xem), leadAi (phiếu khẩn nhất theo AI)}
+    function buildGroups(views) {
+      const by = new Map(), out = [];
+      (views || []).forEach(v => {
+        const k = groupKeyOf(v.it); let g = by.get(k);
+        if (!g) { g = { key: k, views: [] }; by.set(k, g); out.push(g); }
+        g.views.push(v);
+      });
+      out.forEach(g => {
+        if (g.views.length > 1) g.views.sort((a, b) => _byCreated(a.it, b.it));
+        g.rep = g.views.find(v => isPendingItem(v.it)) || g.views[0];
+        const sel = R.groupSel.get(g.key);
+        g.shown = g.views.find(v => v.it.id === sel) || g.rep;
+        g.leadAi = g.views.reduce((best, v) => AI_RANK.indexOf(aiClass(v.it)) < AI_RANK.indexOf(aiClass(best.it)) ? v : best, g.views[0]);
+      });
+      R.groups = new Map(out.map(g => [g.key, g]));
+      return out;
+    }
+    // MỘT hàm duy nhất phân loại trạng thái nhóm (hiển thị, thống kê, chân trang)
+    function groupStatus(g) {
+      if (g.views.some(v => aiClass(v.it) === 'nghi_van')) return 'doubt';
+      if (g.views.some(v => isPendingItem(v.it))) return 'pending';
+      return 'applied';
+    }
+    // MỘT hàm duy nhất quyết định nhóm có qua bộ lọc không (bộ lọc AI + bộ lọc chính + người kiểm)
+    function groupPasses(g) {
+      if (!passesFilter(g.leadAi, 'ai')) return false;
+      const f = (v) => passesFilter(v, 'main');
+      return GROUP_EVERY_FILTERS.includes(R.filter) ? g.views.every(f) : g.views.some(f);
+    }
+    // Biểu ngữ «Xe có N phiếu» + dải nút nhảy tới từng phiếu (chỉ khi N ≥ 2)
+    function groupBarHtml(it) {
+      const mem = groupMembers(it); if (mem.length < 2) return '';
+      const e = (s) => escapeHtml(String(s == null ? '' : s)), p2 = (n) => String(n).padStart(2, '0');
+      const curIdx = Math.max(0, mem.findIndex(m => m.id === it.id));
+      const btns = mem.map((m, k) => {
+        const d = m.createdAt ? new Date(m.createdAt) : null, dt = d ? p2(d.getDate()) + '/' + p2(d.getMonth() + 1) : '';
+        const sd = m.scanData || {}, st = String(sd.tinhTrangGoc || sd.statusRaw || sd.tinhTrangLabel || '').trim();
+        const nm = String(m.sheetLabel || '').trim(), sn = nm.length > 24 ? nm.slice(0, 23) + '…' : nm;
+        const txt = 'Phiếu ' + (k + 1) + (sn ? ' · ' + sn : '') + (dt ? ' · quét ' + dt : '') + (st ? ' · «' + st + '»' : '') + (m.done && !m.dirty ? ' ✔' : '');
+        return `<button type="button" class="btn ${m.id === it.id ? 'btn-primary' : 'btn-ghost'} btn-sm" data-act="grp-pick" data-id="${e(it.id)}" data-pick="${e(m.id)}" title="Nhảy tới phiếu ${k + 1}: khung ảnh về đúng trang và đúng khung xe">${e(txt)}</button>${(typeof roleSelectHtml === 'function' ? roleSelectHtml(m) : '') /*NP:P3-7*/}`;
+      }).join(' ');
+      return `<div class="rv-groupbar" style="margin:6px 0;padding:6px 8px;border:1px dashed #f0ad4e;border-radius:6px"><span class="rv-badge warn">🧾 Xe có ${mem.length} phiếu thu thập khác nhau</span> ${btns}<div class="hint">Cột «TỪ PHIẾU SCAN» bên dưới đang là của phiếu ${curIdx + 1}. Bấm nút phiếu khác để xem / đối chiếu phiếu đó.</div></div>`;
+    }
+    window.ScanGroup = { groupKeyOf, groupMembers, buildGroups, groupStatus, groupPasses, groupBarHtml, AI_RANK };   // cho scan-recheck.js (P4) dùng chung
+  /*NP:P2-1-END*/
+    function renderReview() {
     syncStickyOffset();
     const scroller = document.querySelector('#scanReviewModal .modal-body'), keepTop = scroller ? scroller.scrollTop : 0;
     const views = R.items.map(computeView);
     renderStats(views); buildCheckerSelect(views);
     // --- danh sách ---
-    const list = views.filter(v => passesFilter(v) && matchesSearch(v));
+    const groups = buildGroups(views), list = groups.filter(g => groupPasses(g) && g.views.some(v => matchesSearch(v))).map(g => g.shown);   /*NP:P2-3*/ // mỗi nhóm = 1 thẻ (phiếu đang xem); phần dưới giữ nguyên vì list vẫn là mảng view
     R.listIds = list.map(v => v.it.id);
     const pages = Math.max(1, Math.ceil(list.length / R.pageSize));
     if (R.page > pages) R.page = pages;
     const slice = list.slice((R.page - 1) * R.pageSize, R.page * R.pageSize);
     // Khung ảnh đang mở mà mục đang xem vừa biến khỏi danh sách (vd. đã áp dụng xong) -> tự chuyển sang mục kế tiếp
-    if (R.pane.open && !R.listIds.includes(R.pane.id)) {
+    { /*NP:P2-4*/ const pit = R.pane.open && R.items.find(i => i.id === R.pane.id), pg = pit && R.groups.get(groupKeyOf(pit)); if (pg && list.includes(pg.shown) && pg.shown.it.id !== R.pane.id) R.pane.id = pg.shown.it.id; }   // khung ảnh đang ở 1 phiếu của nhóm vẫn còn trong danh sách → bám phiếu đang hiển thị, không nhảy sang xe khác
+        if (R.pane.open && !R.listIds.includes(R.pane.id)) {
       const next = slice[0];
       if (next) R.pane.id = next.it.id; else { R.pane.open = false; }
     }
@@ -2700,7 +2906,7 @@ const ScanReview = (() => {
       if (prefs.tag && planned.length) lines.push(`<li><b>${P}</b> · cột «Ghi Chú»: thêm dấu nguồn <ins>📷Phiếu dd/mm: ${escapeHtml(planned.map(k => TAG_LABEL[k] || labelOf(k)).join(', '))}</ins></li>`);
       lines.push(`<li class="rv-meta-line"><b>${P}</b> · cột «Phiếu scan», «Kiểm phiếu», «Kết quả đối chiếu phiếu» (luôn ghi)</li>`);
     }
-    $('#rvFooterSummary').innerHTML = `Chờ áp dụng: <b>${todo.length}</b> mục · sẽ cập nhật <b>${fApply}</b> trường từ phiếu${fFix ? ` + <b>${fFix}</b> trường Sheet sửa tay` : ''} (${xeApply} xe) · để kiểm sau <b>${fLater}</b> · giữ Sheet <b>${fSkip}</b>` + (orphanPush ? ` · phiếu lạ ghi tab riêng <b>${orphanPush}</b>` : '');
+    $('#rvFooterSummary').innerHTML = `Chờ áp dụng: <b>${new Set(todo.map(v => groupKeyOf(v.it))).size}</b> mục · sẽ cập nhật <b>${fApply}</b> trường từ phiếu${fFix ? ` + <b>${fFix}</b> trường Sheet sửa tay` : ''} (${/*NP:P5-4*/ new Set(todo.filter(v => v.found && v.fields.some(f => willWrite(f))).map(v => groupKeyOf(v.it))).size} xe) · để kiểm sau <b>${fLater}</b> · giữ Sheet <b>${fSkip}</b>` + (orphanPush ? ` · phiếu lạ ghi tab riêng <b>${orphanPush}</b>` : '');
     $('#rvPreview').innerHTML = lines.length ? '<ul class="rv-preview-list">' + lines.slice(0, 400).join('') + (lines.length > 400 ? `<li>… và ${lines.length - 400} dòng nữa</li>` : '') + '</ul>' : '<p class="hint">Chưa có thay đổi nào chờ ghi.</p>';
     // #2: ẩn / hiện theo SHOW_APPLY_ALL. Khi false → display:none + không cập nhật text (không còn chữ «(N mục)» ở footer).
     { const btnAll = document.getElementById('btnRvApplyAll');
@@ -3438,6 +3644,7 @@ const ScanReview = (() => {
     const it = R.items.find(i => i.id === id); if (!it) return;
     if (R.pane.edit && R.pane.edit.id !== id && !cancelBoxEdit()) return;   // đang chỉnh khung dở: hỏi trước khi chuyển xe
     R.pane.open = true; R.pane.id = id;
+        { /*NP:P2-5*/ const gk = groupKeyOf(it); if (R.groupSel.get(gk) !== id) { R.groupSel.set(gk, id); if (R.listIds.length) renderReview(); } }   // đích là phiếu khác của cùng 1 xe: đổi phiếu đang xem của thẻ rồi vẽ lại
     if (!R.listIds.includes(id)) {
       R.filter = 'all'; R.checker = ''; R.search = '';
       const f = $('#rvFilter'); if (f) f.value = 'all'; const c = $('#rvChecker'); if (c) c.value = ''; const q = $('#rvSearch'); if (q) q.value = '';
@@ -3461,7 +3668,102 @@ const ScanReview = (() => {
     followTag();
     document.querySelectorAll('#rvImgPane [data-pane^="side"], #rvImgPane [data-pane="both"]').forEach(b => b.classList.toggle('btn-primary', b.dataset.pane === (p.mode === 'both' ? 'both' : p.mode)));
   }
-  async function renderPane(force) {
+  /*NP:P1-1*/ // số mặt của phiếu: rec.pageCount, hoặc suy từ 2 + số phần tử rec.extraBlobs (phiếu cũ chưa có pageCount)
+    function pageCountOf(rec) {
+      if (!rec) return 0;
+      const ex = Array.isArray(rec.extraBlobs) ? rec.extraBlobs.length : 0;
+      const pc = Number(rec.pageCount) || Number(rec.pages) || 0;
+      const inferred = ex ? 2 + ex : (rec.backBlob ? 2 : 1);
+      return Math.max(pc, inferred);
+    }
+    // Mặt có xe: người dùng ghim > khung đã lưu > it.pageNo/it.page > mặt 1
+    function pageOfItem(it, n) {
+      const p = R.pane, ov = p.pageOv && p.pageOv.get(it.id), reg = p.regions && p.regions.get(it.id);
+      const k = Number(ov) || Number(reg && reg.page) || Number(it.pageNo) || Number(it.page) || 1;
+      return Math.min(Math.max(1, k), Math.max(1, n || 1));
+    }
+    /*NP:P1-2*/ // thanh chọn mặt động; chỉ hiện khi phiếu > 2 mặt (phiếu 1–2 mặt giữ giao diện cũ)
+    function markNavCur() {
+      const nav = document.getElementById('rvPageNav'); if (!nav) return;
+      nav.querySelectorAll('[data-pnav]').forEach(b => {
+        const k = Number(b.dataset.pnav); if (!k) return;
+        const on = k === R.pane.curPage;
+        b.classList.toggle('btn-primary', on); b.classList.toggle('btn-ghost', !on);
+      });
+    }
+    function updatePageNav(it, keepCur) {
+      bindPageNav();
+      const p = R.pane, nav = document.getElementById('rvPageNav'); if (!nav) return;
+      const n = Number(p.navN) || 0, multi = n > 2;
+      document.querySelectorAll('#rvImgPane [data-pane="side1"], #rvImgPane [data-pane="side2"]').forEach(b => { b.style.display = multi ? 'none' : ''; });
+      const all = document.querySelector('#rvImgPane [data-pane="both"]'); if (all) all.textContent = multi ? 'Tất cả' : 'Cả hai';
+      if (!multi || !it) { nav.style.display = 'none'; nav.innerHTML = ''; return; }
+      const car = pageOfItem(it, n);
+      if (!keepCur) p.curPage = car;
+      const known = !!((p.pageOv && p.pageOv.get(it.id)) || (p.regions && p.regions.get(it.id)) || it.pageNo || it.page);
+      let h = '';
+      for (let k = 1; k <= n; k++) h += `<button type="button" class="btn ${k === p.curPage ? 'btn-primary' : 'btn-ghost'} btn-sm" data-pnav="${k}" title="Xem mặt ${k}">Mặt ${k}</button>`;
+      h += '<span class="hint">·</span>'
+        + '<button type="button" class="btn btn-secondary btn-sm" data-pnav="owner" title="Nhảy tới mặt 1 (thường có tên chủ xe)">👤 Mặt 1 (chủ xe)</button>'
+        + `<button type="button" class="btn btn-secondary btn-sm" data-pnav="car" title="Nhảy tới đúng khung xe đang chọn">🚗 Trang có xe này (mặt ${car})</button>`
+        + '<button type="button" class="btn btn-ghost btn-sm" data-pnav="prev" title="Mặt trước (Alt+←)">‹</button>'
+        + '<button type="button" class="btn btn-ghost btn-sm" data-pnav="next" title="Mặt sau (Alt+→)">›</button>'
+        + '<button type="button" class="btn btn-ghost btn-sm" data-pnav="pin" title="Ghi nhớ: xe này nằm ở mặt đang xem (dùng khi máy chưa xác định được mặt có xe)">📌 Xe ở mặt này</button>'
+        + (known ? '' : '<span class="hint">⚠ Chưa biết xe nằm ở mặt nào — chọn mặt rồi bấm 📌</span>');
+      nav.innerHTML = h; nav.style.display = 'flex';
+    }
+    /*NP:P1-3*/ // nhảy tới 1 mặt (cuộn khung ảnh, chuyển về chế độ xem tất cả nếu đang ở chế độ 1 mặt)
+    function goPage(k) {
+      const p = R.pane, body = document.getElementById('rvImgBody'); if (!p.open || !body) return false;
+      const n = Number(p.navN) || 0; k = Math.min(Math.max(1, Number(k) || 1), Math.max(1, n));
+      if (p.mode !== 'both') { p.mode = 'both'; applyPaneView(); }
+      const pg = body.querySelector(`.rv-pg[data-page="${k}"]`);
+      if (!pg) { toast('Mặt ' + k + ' chưa có ảnh trên máy này.', true); return false; }
+      const bb = pg.getBoundingClientRect(), r = body.getBoundingClientRect();
+      markProg(1200);
+      body.scrollTo({ top: Math.max(0, body.scrollTop + (bb.top - r.top) - 8), behavior: 'smooth' });
+      p.curPage = k; p.userPanned = true;                  // người dùng chủ động chọn mặt: không tự kéo về xe
+      markNavCur();
+      return true;
+    }
+    function bindPageNav() {
+      const nav = document.getElementById('rvPageNav'); if (!nav || nav._npBound) return;
+      nav._npBound = true;
+      nav.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-pnav]'); if (!b) return;
+        const p = R.pane, it = R.items.find(i => i.id === p.id); if (!it) return;
+        const n = Number(p.navN) || 0, v = b.dataset.pnav, cur = Number(p.curPage) || 1;
+        if (v === 'owner') goPage(1);
+        else if (v === 'car') { p.userPanned = false; if (!scrollImageToItem(it.id)) goPage(pageOfItem(it, n)); }
+        else if (v === 'prev') goPage(cur - 1);
+        else if (v === 'next') goPage(cur + 1);
+        else if (v === 'pin') { (p.pageOv || (p.pageOv = new Map())).set(it.id, cur); updatePageNav(it, true); }
+        else goPage(Number(v));
+      });
+      const body = document.getElementById('rvImgBody');
+      if (body && !body._npBound) {
+        body._npBound = true; let tm = 0;
+        body.addEventListener('scroll', () => {            // theo dõi mặt đang xem để tô sáng nút + làm gốc cho ‹ ›
+          if (tm) return;
+          tm = setTimeout(() => {
+            tm = 0; const p = R.pane; if (!p.open || !(Number(p.navN) > 2)) return;
+            const r = body.getBoundingClientRect(); let cur = 1;
+            body.querySelectorAll('.rv-pg').forEach(pg => { if (pg.getBoundingClientRect().top <= r.top + body.clientHeight * 0.35) cur = Number(pg.dataset.page) || cur; });
+            if (cur !== p.curPage) { p.curPage = cur; markNavCur(); }
+          }, 120);
+        });
+      }
+      if (!document._npKeyBound) {
+        document._npKeyBound = true;
+        document.addEventListener('keydown', (e) => {      // phím tắt mặt trước / sau: Alt+← / Alt+→
+          const p = R.pane; if (!p.open || !(Number(p.navN) > 2) || !e.altKey) return;
+          if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+          const t = e.target; if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+          e.preventDefault(); goPage((Number(p.curPage) || 1) + (e.key === 'ArrowRight' ? 1 : -1));
+        });
+      }
+    }
+    async function renderPane(force) {
     const p = R.pane;
     $('#rvImgPane').classList.toggle('hidden', !p.open);
     $('#rvWork').classList.toggle('with-pane', p.open);
@@ -3469,13 +3771,14 @@ const ScanReview = (() => {
       p.urls.forEach(revoke); p.urls = []; p.loadedId = null; p.loadedScan = null; p.zoom = 100; p.regions = new Map(); p.pendingScroll = null;
       p.userPanned = false; p.focusedId = null; p.dragging = false; p.edit = null; p.recRef = null;
       if (p.ro) { p.ro.disconnect(); p.ro = null; }
-      closeChooser(); $('#rvImgBody').innerHTML = ''; return;
+      closeChooser(); $('#rvImgBody').innerHTML = ''; { /*NP:P1-4*/ p.navN = 0; p.curPage = 1; const nv0 = document.getElementById('rvPageNav'); if (nv0) { nv0.style.display = 'none'; nv0.innerHTML = ''; } } return;
     }
     const it = R.items.find(i => i.id === p.id); if (!it) return;
     refreshPaneActions();
     $('#rvImgTitle').textContent = '📷 ' + (it.bienSoRaw || '(không đọc được biển)');
-    // Cùng 1 tờ (phiếu nhiều xe): KHÔNG nạp lại ảnh — chỉ đổi khung xe đang chọn
-    if (!force && p.loadedScan === it.scanId) { markBoxes(); return; }
+    // người dùng đã chuyển sang mục khác trong lúc nạp
+        /*NP:P5-1-MOVED*/ // đoạn tải đủ mặt 3..N đã chuyển xuống ngay sau khi nạp rec (tránh dùng rec/token trước khi khai báo)
+    if (!force && p.loadedScan === it.scanId) { markBoxes(); updatePageNav(it); /*NP:P1-5*/ return; }
     const token = ++p.token;
     let rec = await DB.dbGet(ST_SCANS, it.scanId);
     if (rec && window.ScanSync && !rec.frontBlob && rec.cloud) {            // phiếu từ máy khác: tải ảnh từ online
@@ -3483,7 +3786,8 @@ const ScanReview = (() => {
       rec = await ScanSync.ensureBlobs(rec);
     }
     if (token !== p.token) return;                      // người dùng đã chuyển sang mục khác trong lúc nạp
-    p.urls.forEach(revoke); p.urls = []; p.loadedId = it.id; p.loadedScan = it.scanId; p.pendingScroll = null;
+    /*NP:P5-1*/ if (rec && window.ScanSync && rec.cloud && rec.frontBlob && (pageCountOf(rec) - 2 > (rec.extraBlobs || []).filter((x) => x && x.blob).length)) { $('#rvImgInfo').textContent = '⏳ Đang tải các mặt còn thiếu từ online…'; rec = await ScanSync.ensureBlobs(rec); if (token !== p.token) return; }
+        p.urls.forEach(revoke); p.urls = []; p.loadedId = it.id; p.loadedScan = it.scanId; p.pendingScroll = null;
     p.recRef = rec ? { id: rec.id, extracted: rec.extracted } : null;
     p.regions = effectiveRegions(p.recRef);
     if (p.ro) { p.ro.disconnect(); p.ro = null; }
@@ -3498,7 +3802,8 @@ const ScanReview = (() => {
     markProg(600);                                      // nạp ảnh mới: mọi dịch chuyển cuộn lúc này không tính là người dùng kéo
     applyPaneView();
     drawBoxes();
-    if (window.ResizeObserver) { p.ro = new ResizeObserver(layoutBoxes); document.querySelectorAll('#rvImgBody .rv-pg-img').forEach(i => p.ro.observe(i)); }
+    p.navN = pageCountOf(rec); updatePageNav(it);   /*NP:P1-6*/ // số mặt + thanh chọn mặt (chỉ hiện khi > 2 mặt)
+        if (window.ResizeObserver) { p.ro = new ResizeObserver(layoutBoxes); document.querySelectorAll('#rvImgBody .rv-pg-img').forEach(i => p.ro.observe(i)); }
     scrollImageToItem(it.id);                           // mở ảnh là tới ngay chỗ xe đang xem
     maybeAutoOrient(rec);                               // phiếu cũ chưa kiểm hướng -> tự nhận hướng (nền)
     updateBoxBar();
@@ -3627,6 +3932,7 @@ const ScanReview = (() => {
       else if (act === 'toggle-dead') await onToggleDead(it, el.checked);
       else if (act === 'tick-img') await onToggleImgChecked(it, el.checked);
       else if (act === 'party-role') await onPartyRole(it, el.value);
+            else if (act === 'role-set') await onRoleSet(it, el.value);   /*NP:P3-8*/
       else if (act === 'party-move') await onPartyMove(it, key, el.value);
       else if (act === 'slot-x') await onSlotEdit(it, 'x', el.value);
       else if (act === 'slot-y') await onSlotEdit(it, 'y', el.value);
@@ -3683,6 +3989,7 @@ const ScanReview = (() => {
       const act = b.dataset.act;
       if (act === 'view') { R.pane.zoom = 100; await setFocus(it.id, true); }
       else if (act === 'rescan') await rescanSheet(it);
+            else if (act === 'grp-pick') { if (b.dataset.pick) await goToItem(b.dataset.pick); }   /*NP:P2-7*/ // nhảy tới phiếu k của cùng 1 xe (đúng trang, đúng khung)
       else if (act === 'apply-one') {
         if (!isWriteConnected() && !confirm('Chưa kết nối ghi Sheet: chỉ lưu trên máy. Vẫn áp dụng?')) return;
         await applyViews([computeView(it)], 'Đang áp dụng');
@@ -4111,7 +4418,7 @@ const ScanReview = (() => {
     revokeUrls(); V.idx = i;
     let rec = await DB.dbGet(ST_SCANS, V.ids[i]);
     // Phiếu quét ở máy khác: ảnh đang nằm online -> tải về (và nhớ trong máy) trước khi hiển thị
-    if (rec && window.ScanSync && !rec.frontBlob && rec.cloud) {
+    if (rec && window.ScanSync && rec.cloud && (!rec.frontBlob || (pageCountOf(rec) - 2 > (rec.extraBlobs || []).filter((x) => x && x.blob).length))) {   /*NP:P5-1*/
       $('#svFront').innerHTML = '<div class="sv-empty">⏳ Đang tải ảnh từ online…</div>'; $('#svBack').innerHTML = '';
       rec = await ScanSync.ensureBlobs(rec);
       if (V.idx !== i) return;                       // người dùng đã chuyển phiếu khác trong lúc tải
@@ -4138,7 +4445,8 @@ const ScanReview = (() => {
       : '';
     $('#svInfo').innerHTML = `Nguồn: <b>${escapeHtml(rec.sheetLabel || rec.fileName || '')}</b> · quét lúc ${new Date(rec.timestamp).toLocaleString('vi-VN')} · mã ${escapeHtml(rec.id.slice(0, 8))}` +
       `<br>Phiếu này gồm ${items.length} xe (cùng mở ra ảnh này): ${plates}`;
-    const act = $('#svActions');
+    viewerPageNav(rec, items);   /*NP:P1-8*/
+        const act = $('#svActions');
     if (act) act.innerHTML = window.ScanFiles
       ? `<button type="button" class="btn btn-primary btn-sm" data-dl="pdf" ${rec.frontBlob || rec.cloud ? '' : 'disabled'}>⬇ PDF đầy đủ (2 mặt)</button> `
         + `<button type="button" class="btn btn-ghost btn-sm" data-dl="front">⬇ Ảnh mặt 1</button> `
@@ -4158,7 +4466,30 @@ const ScanReview = (() => {
       }
     }
   }
-  async function openViewer({ plate, scanId }) {
+  /*NP:P1-8*/ // màn xem phiếu: thanh chọn mặt khi phiếu > 2 mặt (cuộn tới mặt 1, mặt 2, mặt 3..N); không thêm gì với phiếu 1–2 mặt
+    function viewerPageNav(rec, items) {
+      let nav = document.getElementById('svPageNav');
+      if (!nav) {
+        nav = document.createElement('div'); nav.id = 'svPageNav'; nav.className = 'sv-tabs';
+        const info = document.getElementById('svInfo'); if (info) info.insertAdjacentElement('afterend', nav);
+        nav.addEventListener('click', (e) => {
+          const b = e.target.closest('[data-svpg]'); if (!b) return;
+          let k = b.dataset.svpg; if (k === 'owner') k = 1; else if (k === 'car') k = Number(nav._car) || 1; else k = Number(k);
+          const el = k === 1 ? document.getElementById('svFront') : (k === 2 ? document.getElementById('svBack') : document.querySelectorAll('#svExtra .sv-pane')[k - 3]);
+          if (el) el.scrollIntoView({ block: 'start', behavior: 'smooth' }); else toast('Mặt ' + k + ' chưa có ảnh trên máy này.', true);
+        });
+      }
+      const n = pageCountOf(rec);
+      if (n <= 2) { nav.style.display = 'none'; nav.innerHTML = ''; return; }
+      const mine = (items || []).find(x => x.bienSo && x.bienSo === V.plate), car = mine ? Math.min(n, Math.max(1, Number(mine.pageNo) || Number(mine.page) || 1)) : 1;
+      nav._car = car;
+      let h = '';
+      for (let k = 1; k <= n; k++) h += `<button type="button" class="btn ${k === car ? 'btn-primary' : 'btn-ghost'} btn-sm" data-svpg="${k}">Mặt ${k}</button> `;
+      h += '<button type="button" class="btn btn-secondary btn-sm" data-svpg="owner">👤 Mặt 1 (chủ xe)</button> '
+        + `<button type="button" class="btn btn-secondary btn-sm" data-svpg="car">🚗 Trang có xe (mặt ${car})</button>`;
+      nav.innerHTML = h; nav.style.display = '';
+    }
+    async function openViewer({ plate, scanId }) {
     const link = plate ? linkMap.get(plate) : null;
     const ids = scanId ? [scanId, ...(link ? link.scanIds.filter(x => x !== scanId) : [])] : (link ? link.scanIds.slice() : []);
     if (!ids.length) { toast('Xe này chưa có phiếu scan lưu trên máy này.', true); return; }
