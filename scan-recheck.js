@@ -608,7 +608,17 @@
 
     parts.push({ text: promptText });
 
-    const r = await S.geminiGenerate({ parts, schema: AI_CMP_SCHEMA, priority: (opts && opts.priority) || 'low', onStatus: (m) => { if (opts && opts.onStatus) opts.onStatus(m); } });
+    let r;
+        try {
+          r = await S.geminiGenerate({ parts, schema: AI_CMP_SCHEMA, priority: (opts && opts.priority) || 'low', onStatus: (m) => { if (opts && opts.onStatus) opts.onStatus(m); } });
+        try { if (window.ScanDecideStore) window.ScanDecideStore.clearAiDown(it.id); } catch (_) { /* bỏ qua */ }   // AI trả lời được → gỡ nhãn «AI chưa kiểm»
+            } catch (e) {   /*NP:P8-1*/
+          if (/quota|quá tải|overload|429|503/i.test(String((e && (e.kind || e.code)) || '') + ' ' + String((e && e.message) || ''))) {
+            e.aiUnavailable = true;
+            try { if (window.ScanDecideStore) window.ScanDecideStore.markAiDown(it.id); } catch (_) { /* bỏ qua */ }
+          }
+          throw e;
+        }
     let data;
     try { data = JSON.parse(r.text); } catch (e) { throw new Error('Gemini trả về JSON không hợp lệ: ' + (r.text || '').slice(0, 120)); }
     return Object.assign({ fields: [], truongKhongRo: [], notes: '', _model: r.model, _ms: r.ms, _keys: fields.map(f => f.key) }, data, { _keys: fields.map(f => f.key) });
@@ -892,7 +902,16 @@
     return res;
   }
   // Nút «↩ Rà lại các quyết định AI cũ»: thử khô → hỏi → chạy ngầm (nhường người dùng) → MỘT bước hoàn tác chung trong lịch sử
-  async function revertAuditRun(opts) {
+  async function _reauditAiDecisions(summary) {   /*NP:P9-2*/ // gắn lại độ tin cậy cho quyết định AI cũ bằng bộ quyết định mới; ca mâu thuẫn vào hàng chờ xem thủ công, KHÔNG tự đổi dữ liệu
+      try {
+        if (!window.ScanReviewDec || typeof window.ScanReviewDec.reaudit !== 'function') return null;
+        const r = await window.ScanReviewDec.reaudit();
+        if (summary) summary.reaudit = r;
+        if (r && r.ai) toast(`Gắn lại độ tin cậy cho ${r.ai} quyết định AI cũ: ${r.conflicts} ca mâu thuẫn với quy tắc đã vào hàng chờ xem thủ công (bộ lọc «AI bất đồng»).`);
+        return r;
+      } catch (e) { console.warn('[recheck] gắn lại độ tin cậy lỗi', e); return null; }
+    }
+    async function revertAuditRun(opts) {
     opts = opts || {};
     if (window._aiAuditRunning || window._aiRecheckRunning) { toast('Đang có tiến trình AI khác chạy — thử lại sau.', true); return null; }
     window._aiAuditRunning = true;
@@ -906,7 +925,7 @@
       const nDoubt = dry.items.filter(x => x.plan.some(p => p.action === 'doubt')).length;
       const summary = { revertItems: nRev, doubtItems: nDoubt, items: dry.items.length };
       if (opts.dry) return summary;
-      if (!nRev && !nDoubt) { toast('Không có quyết định AI cũ nào cần hoàn tác.'); return summary; }
+      if (!nRev && !nDoubt) { toast('Không có quyết định AI cũ nào cần hoàn tác.'); await _reauditAiDecisions(summary); return summary; }
       const okGo = (opts.confirm === false) || window.confirm(`Rà lại các quyết định AI cũ:\n• ${nRev} mục sẽ hoàn tác về giá trị Sheet cũ\n• ${nDoubt} mục sẽ chuyển NGHI VẤN cho bạn xem\nChạy ngầm bây giờ? (Có thể hoàn tác bằng nút Hoàn tác ở màn So sánh)`);
       if (!okGo) return summary;
       const collect = []; let done = 0, rev = 0, dbt = 0;
@@ -923,6 +942,7 @@
       try { if (collect.length && typeof record === 'function') record(`Rà lại quyết định AI cũ (${collect.length} mục)`, collect); } catch (_) {}
       await refreshReviewUi(true); refreshMainTable();
       toast(`Rà lại xong: hoàn tác ${rev} trường, ${dbt} trường chuyển nghi vấn.`);
+            await _reauditAiDecisions(summary);
       return Object.assign(summary, { reverted: rev, doubt: dbt });
     } finally { window._aiAuditRunning = false; }
   }

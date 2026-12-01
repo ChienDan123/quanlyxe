@@ -2043,6 +2043,8 @@ const ScanReview = (() => {
   }
   function passesFilter(v, only) {   /*NP:P2-2*/ // only: 'ai' = chỉ người kiểm + bộ lọc AI · 'main' = chỉ người kiểm + bộ lọc chính · bỏ trống = đủ cả (như cũ)
     if (!passesChecker(v)) return false;
+    if (!decPasses(v)) return false;   /*NP:P7-2*/ // bộ lọc duyệt thủ công (độ tin cậy, loại, lý do, nguồn, trạng thái, có biển/khung/máy)
+    // Bộ lọc AI: CHỈ áp khi #rvAvFilter khác 'all'
     // Bộ lọc AI: CHỈ áp khi #rvAvFilter khác 'all' (khi 'all' = KHÔNG lọc gì thêm — tập kết quả = đúng bộ lọc chính)
     const avEl = document.getElementById('rvAvFilter');
     const avMode = avEl ? String(avEl.value || 'all') : 'all';
@@ -2675,8 +2677,286 @@ const ScanReview = (() => {
     }
     return out.sort((x, y) => x.score - y.score).slice(0, max);
   }
+  /*NP:P7-1*/ // ===== Quyết định hợp nhất cho phiếu (scan-match.js + scan-decide.js): thay 2 khối «TRÙNG tên chủ» / «Biển gần giống» =====
+  const DEC = { idx: null, ref: null, len: -1, at: 0, ver: 0, mem: null, cache: new Map(), filter: null, scan: null, cfg: null, sorted: false, keysBound: false };
+  const DEC_MEM_KEY = 'scanConfuseMem.v1', DEC_LOG_KEY = 'scanDecideLog.v1', DEC_CFG_KEY = 'scanDecideCfg.v1';
+  const decReady = () => !!(window.ScanMatch && window.ScanDecide);
+  function decCfg() { if (!DEC.cfg) DEC.cfg = {}; return DEC.cfg; }   /*NP:P8-2 bản đầy đủ nạp bất đồng bộ từ kho ScanDecideStore bởi decHydrate()*/
+  function decMem() {
+    if (!DEC.mem) {
+      DEC.mem = window.ScanDecide.newMemory();   /*NP:P8-2*/ // bản đầy đủ nạp bất đồng bộ từ kho ScanDecideStore bởi decHydrate()
+      window.ScanMatch.setCostHook(window.ScanDecide.hookFor(DEC.mem, decCfg()));
+    }
+    return DEC.mem;
+  }
+  function decSaveMem() { try { if (window.ScanDecideStore) window.ScanDecideStore.saveMemory(decMem()); else localStorage.setItem(DEC_MEM_KEY, window.ScanDecide.exportMemory(decMem())); } catch (e) { /* bỏ qua */ } }
+    /*NP:P8-4*/ // Nạp bộ nhớ nhầm lẫn + cấu hình từ kho của app (IndexedDB); lần đầu tự chuyển từ localStorage cũ; xong thì tính lại các ca đang hiện
+    async function decHydrate() {
+      const St = window.ScanDecideStore; if (!St || !decReady()) return false;
+      try {
+        await St.migrate('mem', localStorage, [DEC_MEM_KEY]);
+        await St.migrate('cfg', localStorage, [DEC_CFG_KEY]);
+        const m = await St.loadMemory(), c = await St.loadCfg();
+        DEC.cfg = c || {};
+        if ((m.ver || 0) >= (decMem().ver || 0)) DEC.mem = m;
+        window.ScanMatch.setCostHook(window.ScanDecide.hookFor(DEC.mem, decCfg()));
+        DEC.cache.clear(); DEC.hydrated = true;
+        try { renderReview(); } catch (e) { /* chưa vẽ được */ }
+        return true;
+      } catch (e) { console.warn('[scan-review] decHydrate', e); return false; }
+    }
+    if (document.readyState === 'complete') setTimeout(decHydrate, 500); else window.addEventListener('load', () => setTimeout(decHydrate, 500));
+  function decLog(it, before, after, source) {
+    try { const a = JSON.parse(localStorage.getItem(DEC_LOG_KEY) || '[]'); a.push(window.ScanDecide.logEntry(it, before, after, source)); localStorage.setItem(DEC_LOG_KEY, JSON.stringify(a.slice(-500))); } catch (e) { /* bỏ qua */ }
+  }
+  function decIndex() {
+    const rows = state.rawData || [];
+    if (DEC.idx && DEC.ref === rows && DEC.len === rows.length) return DEC.idx;
+    DEC.idx = window.ScanMatch.buildIndex(rows.map((r) => window.ScanDecide.rowFromSheet(r, (row, k) => sheetVal(row, k))), { asOf: Date.now() });
+    DEC.ref = rows; DEC.len = rows.length; DEC.at = Date.now(); DEC.ver++; DEC.cache.clear();
+    return DEC.idx;
+  }
+  function decKey(it) {
+    const SD = window.ScanDecide, t = SD.ticketFromItem(it);
+    if (SD.plateReadStatus(it) === 'khong_ghi') t.bienSo = '';
+    return { t, key: SD.cacheKey(it.id, DEC.ver, decMem().ver) + '|' + window.ScanMatch.hashOf(JSON.stringify(t)) };
+  }
+  function decPeek(it) { try { return DEC.cache.get(decKey(it).key) || null; } catch (e) { return null; } }
+  function decideItem(it) {
+    const idx = decIndex(), k = decKey(it);   // decIndex() trước: đổi dữ liệu Sheet thì xoá cache cũ
+    let dec = DEC.cache.get(k.key);
+    if (!dec) { dec = window.ScanMatch.decide(k.t, idx, {}); if (DEC.cache.size > 8000) DEC.cache.clear(); DEC.cache.set(k.key, dec); }
+    return dec;
+  }
+  /*NP:P9-0*/ // ===== Gắn lại độ tin cậy cho quyết định AI cũ bằng bộ quyết định mới (không đổi dữ liệu) =====
+    // «Ý kiến AI» của một mục: suy từ trạng thái hiện tại nếu AI từng đổi/khoá trường của mục này (recheck.changes by 'ai' hoặc recheck.locked by 'ai')
+    function decAiOpinion(it) {
+      const rc = it && it.recheck; if (!rc) return null;
+      const aiCh = (Array.isArray(rc.changes) ? rc.changes : []).filter((c) => c && c.by === 'ai');
+      const locks = Object.values(rc.locked || {}).filter((l) => l && l.by === 'ai');
+      if (!aiCh.length && !locks.length) return null;
+      const confs = locks.map((l) => l.confidence).filter((n) => typeof n === 'number');
+      const conf = confs.length ? Math.min.apply(null, confs) : 70;
+      let v; try { v = computeView(it); } catch (e) { return null; }
+      return (v && v.found && v.row) ? { quyet_dinh: 'GAN_XE_CO', id_xe: v.row._rowId, do_tin_cay: conf } : { quyet_dinh: 'XE_MOI', id_xe: null, do_tin_cay: conf };
+    }
+    // Quyết định hiển thị/lọc: quy tắc, và (nếu mục đã được rà lại AI cũ) gộp thêm ý kiến AI — AI không bao giờ tự nâng độ chắc
+    function decideFull(it) {
+      let dec = decideItem(it);
+      if (it && it.decAiChecked) { const op = decAiOpinion(it); if (op) { try { dec = window.ScanMatch.combineAi(dec, op); } catch (e) { /* giữ quyết định quy tắc */ } } }
+      return dec;
+    }
+    async function decReaudit() {
+      const out = { ai: 0, rescored: 0, conflicts: 0, skipped: 0 };
+      if (!decReady() || !state.rawData || !state.rawData.length) return out;
+      let k = 0;
+      for (const it of R.items) {
+        const op = decAiOpinion(it); if (!op) continue;
+        out.ai++;
+        if (it.decReview === 'da_duyet' || it.decReview === 'da_sua' || it.decReview === 'bo_qua') { out.skipped++; continue; }   // người dùng đã quyết: không đụng (giữ nguyên chuẩn đo độ chính xác)
+        let dec; try { dec = window.ScanMatch.combineAi(decideItem(it), op); } catch (e) { continue; }
+        const conflict = (dec.nhan || []).indexOf('BAT_DONG') >= 0 || dec.quyetDinh === 'KHONG_QUYET_DINH';
+        if (it.decAiChecked && it.decScore === dec.diem && !!it.decConflict === conflict) continue;
+        it.decAiChecked = true; it.decScore = dec.diem; it.decConflict = conflict; it.decSource = 'ai';
+        if (conflict) { it.decReview = 'chua_xem'; out.conflicts++; }
+        out.rescored++;
+        await saveItem(it); decLog(it, '', conflict ? 'ai_bat_dong' : 'ai_gan_lai', 'ai_ra_lai');
+        if (++k % 40 === 0) await new Promise((r) => setTimeout(r, 0));   // nhường luồng chính
+      }
+      try { renderReview(); } catch (e) { /* chưa vẽ được */ }
+      return out;
+    }
+    window.ScanReviewDec = { reaudit: decReaudit, aiOpinion: decAiOpinion };
+    function decStyle() {
+    if (document.getElementById('rvDecStyle')) return;
+    const s = document.createElement('style'); s.id = 'rvDecStyle';
+    s.textContent = '.rv-decision{border:1px solid #cbd5e1;border-radius:8px;padding:8px 10px;margin:6px 0;background:#f8fafc}.rv-lv-chac{border-color:#16a34a}.rv-lv-xem{border-color:#d97706;background:#fffbeb}.rv-lv-thu_cong{border-color:#dc2626;background:#fef2f2}' +
+      '.rv-conf{display:inline-block;min-width:44px;text-align:center;font-weight:700;border-radius:10px;padding:1px 8px;background:#e2e8f0}.rv-chip{display:inline-block;font-size:12px;border-radius:10px;padding:1px 8px;background:#e0f2fe;margin:2px 2px 0 0}' +
+      '.rv-cmp{border-collapse:collapse;margin:6px 0;font-size:13px}.rv-cmp td,.rv-cmp th{border:1px solid #e2e8f0;padding:2px 8px;text-align:left}.rv-diff{background:#fecaca;color:#b91c1c;font-weight:700;border-radius:2px}' +
+      '.rv-dec-fix input{width:130px}.rv-decpanel{margin:6px 0;font-size:13px}.rv-decpanel select,.rv-decpanel input{font-size:12px}.rv-sim-ov{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:99999;display:flex;align-items:center;justify-content:center}.rv-sim{background:#fff;border-radius:10px;padding:14px;max-width:560px;max-height:80vh;overflow:auto}';
+    document.head.appendChild(s);
+  }
+  /*NP:P8-7*/ // «Xác nhận nhanh = áp dụng luôn» + «Tự áp dụng khi độ tin cậy ≥ X» (mặc định TẮT): chỉ mức «Chắc chắn», chỉ ca GHI PHIẾU LẠ MỚI, chỉ sau khi người dùng bấm «Rà soát phiếu lạ»; ghi nhật ký; hoàn tác cả lô bằng «Quay lại bước trước»
+    async function decAutoApply(list) {
+      const SD = window.ScanDecide, c = decCfg(), settings = { quickApply: !!prefs.quick, autoApplyOn: !!c.autoApplyOn, autoApplyMin: c.autoApplyMin };
+      if (!settings.quickApply || !settings.autoApplyOn || !isWriteConnectedOrLocal()) return 0;
+      const views = [], before = {};
+      for (const e of (list || [])) {
+        const x = e.it; if (!x || x.done || x.decReview || views.length >= 100) continue;   // đã có người xem/duyệt/bỏ qua → không đụng
+        const dec = decideItem(x);
+        if (dec.quyetDinh !== 'XE_MOI' || !SD.mayAutoApply(dec, settings, c)) continue;
+        before[x.id] = clone(x);
+        x.orphanDecision = 'apply'; x.decReview = 'tu_dong'; x.decSource = 'quy_tac'; x.decScore = dec.diem; x.dirty = true;   // 'tu_dong' không tính vào «Độ chính xác thực tế»
+        await saveItem(x); decLog(x, '', 'tu_dong', 'quy_tac_tu_dong');
+        views.push(computeView(x));
+      }
+      if (!views.length) return 0;
+      await applyViews(views, 'Đang áp dụng', undefined, before);
+      toast('Đã tự áp dụng ' + views.length + ' phiếu lạ mức «Chắc chắn». Bấm «Quay lại bước trước» để hoàn tác.');
+      return views.length;
+    }
+    function decideShown(it) {   /*NP:P8-5*/
+      const dec = decideItem(it);
+      if (it.decAiChecked) { try { return decideFull(it); } catch (e) { /* giữ dec */ } }   /*NP:P9-1*/
+          try { if (window.ScanDecideStore && window.ScanDecideStore.aiDownIds().indexOf(it.id) >= 0 && (dec.nhan || []).indexOf('AI_CHUA_XU_LY') < 0) return window.ScanMatch.combineAi(dec, null); } catch (e) { /* giữ dec */ }
+      return dec;
+    }
+    function decisionBlock(it) { decStyle(); return window.ScanDecide.decisionHtml(it, decideShown(it), { cfg: decCfg() }); }
+  function decEntry(it, dec) {
+    const SD = window.ScanDecide;
+    return { id: it.id, dec, ticket: SD.ticketFromItem(it), nguon: it.decSource || ((dec.nhan || []).indexOf('AI_QUYET_DINH') >= 0 ? 'ai' : 'quy_tac'), trangThai: it.decReview || 'chua_xem', plateStatus: SD.plateReadStatus(it) };
+  }
+  // Nối vào bộ lọc hiện có (passesFilter): chỉ lọc khi người dùng đã chọn điều kiện
+  function decPasses(v) {
+    if (!decReady()) return true;
+    if (DEC.filter === null) DEC.filter = window.ScanDecide.loadFilter(localStorage);
+    const f = DEC.filter;
+    if (!Object.keys(f).some((k) => k !== 'sort' && f[k] != null && f[k] !== 'all' && f[k] !== '')) return true;
+    return window.ScanDecide.passes(decEntry(v.it, decideFull(v.it)), f, decCfg());   /*NP:P9-1 mục đã rà lại AI cũ: lọc theo quyết định đã gộp ý kiến AI*/
+  }
+  function decSortList(list) {
+    if (!decReady() || !DEC.filter || !DEC.filter.sort) return;
+    const asc = DEC.filter.sort === 'asc', score = (v) => { const d = decPeek(v.it) || decideItem(v.it); return d.diem; };
+    list.sort((a, b) => (score(a) - score(b)) * (asc ? 1 : -1));
+  }
+  function decAccuracy() {
+    const rec = R.items.filter((i) => (i.decReview === 'da_duyet' || i.decReview === 'da_sua') && typeof i.decScore === 'number').map((i) => ({ diem: i.decScore, dung: i.decReview === 'da_duyet' }));
+    return window.ScanDecide.accuracyBands(rec, decCfg());
+  }
+  const DEC_OPT = {
+    muc: [['all', 'Mọi mức'], ['chac', 'Chắc chắn'], ['xem', 'Nên xem lại'], ['thu_cong', 'Thủ công']],
+    loai: [['all', 'Mọi loại'], ['GAN_XE_CO', 'Gán vào xe có sẵn'], ['XE_MOI', 'Ghi phiếu lạ mới'], ['KHONG_QUYET_DINH', 'Không quyết định được'], ['TRUNG_PHIEU', 'Nghi trùng phiếu']],
+    ly: [['all', 'Mọi lý do/cờ'], ['xung_dot', 'Xung đột'], ['nhieu_ung_vien', 'Nhiều ứng viên'], ['khong_ghi_bien', 'Không ghi biển'], ['lech_ky_tu', 'Lệch ký tự'], ['trung_khung_may', 'Trùng khung/máy'], ['bat_dong', 'AI bất đồng']],
+    nguon: [['all', 'Mọi nguồn'], ['quy_tac', 'Quy tắc'], ['ai', 'AI'], ['nguoi_dung', 'Người dùng']],
+    trangThai: [['all', 'Mọi trạng thái'], ['chua_xem', 'Chưa xem'], ['da_duyet', 'Đã duyệt'], ['da_sua', 'Đã sửa'], ['bo_qua', 'Bỏ qua']]
+  };
+  function renderDecPanel(views) {
+    if (!decReady()) return;
+    decStyle();
+    let el = document.getElementById('rvDecPanel');
+    if (!el) {
+      const st = document.getElementById('rvStats'); if (!st) return;
+      st.insertAdjacentHTML('beforebegin', '<div id="rvDecPanel" class="rv-decpanel"></div>'); el = document.getElementById('rvDecPanel');
+      el.addEventListener('change', (e) => { const t = e.target; if (!t.dataset || !t.dataset.dk) return; const v = t.value; DEC.filter = Object.assign({}, DEC.filter || {}); if (v === '' || v === 'all') delete DEC.filter[t.dataset.dk]; else if (t.dataset.dk === 'coBien' || t.dataset.dk === 'coKhungMay') DEC.filter[t.dataset.dk] = v === 'co'; else if (t.dataset.dk === 'minDiem' || t.dataset.dk === 'maxDiem') DEC.filter[t.dataset.dk] = Number(v); else DEC.filter[t.dataset.dk] = v; window.ScanDecide.saveFilter(localStorage, DEC.filter); R.page = 1; renderReview(); });
+      el.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-dact]'); if (!b) return; const a = b.dataset.dact;
+        if (a === 'scan') runDecScan(); else if (a === 'pause') { if (DEC.scan) DEC.scan.paused = !DEC.scan.paused; } else if (a === 'stop') { if (DEC.scan) DEC.scan.stopped = true; }
+        else if (a === 'mem-export') { const bl = new Blob([window.ScanDecide.exportMemory(decMem())], { type: 'application/json' }), u = URL.createObjectURL(bl), l = document.createElement('a'); l.href = u; l.download = 'bo-nho-nham-lan.json'; l.click(); setTimeout(() => URL.revokeObjectURL(u), 1000); }
+        else if (a === 'mem-clear') { if (confirm('Xoá toàn bộ bộ nhớ nhầm lẫn đã học?')) { DEC.mem = window.ScanDecide.clearMemory(); DEC.mem.ver = Date.now(); window.ScanMatch.setCostHook(window.ScanDecide.hookFor(DEC.mem, decCfg())); decSaveMem(); renderReview(); } }
+        else if (a === 'prev' || a === 'next') decStep(a === 'next' ? 1 : -1);
+        else if (a === 'auto') { const c = decCfg(); c.autoApplyOn = !!b.checked; try { if (window.ScanDecideStore) window.ScanDecideStore.saveCfg(c); else localStorage.setItem(DEC_CFG_KEY, JSON.stringify(c)); } catch (e) { /* bỏ qua */ } }   /*NP:P8-3*/
+      });
+    }
+    const SD = window.ScanDecide, f = DEC.filter || (DEC.filter = SD.loadFilter(localStorage)), entries = [];
+    views.forEach((v) => { const d = decPeek(v.it); if (d) entries.push(decEntry(v.it, v.it.decAiChecked ? decideFull(v.it) : d)); });   /*NP:P9-1 số đếm «AI bất đồng» tính cả ca đã rà lại*/
+    const sel = (k, label) => { const cnt = SD.countOptions(entries, k, DEC_OPT[k].map((o) => o[0]), f, decCfg()); return '<select data-dk="' + k + '" title="' + label + '">' + DEC_OPT[k].map(([v, l]) => '<option value="' + v + '"' + ((f[k] || 'all') === v ? ' selected' : '') + '>' + l + (v === 'all' ? '' : ' (' + cnt[v] + ')') + '</option>').join('') + '</select> '; };
+    const tri = (k, l) => '<select data-dk="' + k + '" title="' + l + '"><option value="all">' + l + '</option><option value="co"' + (f[k] === true ? ' selected' : '') + '>Có</option><option value="khong"' + (f[k] === false ? ' selected' : '') + '>Không</option></select> ';
+    const acc = decAccuracy(), c = decCfg();
+    el.innerHTML = '<details' + (DEC.open ? ' open' : '') + ' ontoggle="window.__rvDecOpen=this.open"><summary>🧭 <b>Bộ lọc duyệt thủ công</b> (quy tắc) · đã tính ' + entries.length + '/' + views.length + ' phiếu · dữ liệu Sheet nạp lúc ' + (DEC.at ? new Date(DEC.at).toLocaleTimeString() : '—') + '</summary>' +
+      sel('muc', 'Mức tin cậy') + sel('loai', 'Loại quyết định') + sel('ly', 'Lý do / cờ') + sel('nguon', 'Nguồn quyết định') + sel('trangThai', 'Trạng thái duyệt') + tri('coBien', 'Có biển?') + tri('coKhungMay', 'Có khung/máy?') +
+      ' Tin cậy từ <input type="number" min="0" max="100" style="width:56px" data-dk="minDiem" value="' + (f.minDiem == null ? '' : f.minDiem) + '"> đến <input type="number" min="0" max="100" style="width:56px" data-dk="maxDiem" value="' + (f.maxDiem == null ? '' : f.maxDiem) + '"> ' +
+      '<select data-dk="sort"><option value="">Thứ tự gốc</option><option value="asc"' + (f.sort === 'asc' ? ' selected' : '') + '>Tin cậy tăng dần (nghi nhất trước)</option><option value="desc"' + (f.sort === 'desc' ? ' selected' : '') + '>Tin cậy giảm dần</option></select> ' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-dact="prev" title="Phím [">◀</button><button type="button" class="btn btn-ghost btn-sm" data-dact="next" title="Phím ]">▶</button><br>' +
+      '<button type="button" class="btn btn-secondary btn-sm" data-dact="scan">🧮 Rà soát phiếu lạ</button> <button type="button" class="btn btn-ghost btn-sm" data-dact="pause">⏸/▶ Tạm dừng</button> <button type="button" class="btn btn-ghost btn-sm" data-dact="stop">⏹ Dừng</button> <span id="rvDecScanInfo" class="hint">' + decScanText() + '</span><br>' +
+      '<span class="hint">Bộ nhớ nhầm lẫn: ' + Object.keys(decMem().n).length + ' kiểu đã học</span> <button type="button" class="btn btn-ghost btn-sm" data-dact="mem-export">⬇ Xuất</button> <button type="button" class="btn btn-ghost btn-sm" data-dact="mem-clear">🗑 Xoá</button> ' +
+      '<label class="hint"><input type="checkbox" data-dact="auto"' + (c.autoApplyOn ? ' checked' : '') + '> Tự áp dụng khi độ tin cậy ≥ ' + (c.autoApplyMin || window.ScanDecide.CFG.AUTO_APPLY_MIN) + ' (chỉ có tác dụng khi «Xác nhận nhanh = áp dụng luôn» đang bật; mặc định TẮT)</label><br>' +
+      '<b>Độ chính xác thực tế</b>: ' + acc.rows.map((r) => '<span class="rv-chip">' + r.band + ': ' + SD.accuracyText(r) + '</span>').join(' ') + (acc.goiY ? ' <span class="error-text">' + acc.goiY + '</span>' : '') + '</details>';
+    const det = el.querySelector('details'); if (det && window.__rvDecOpen) det.open = true;
+    if (!DEC.keysBound) { DEC.keysBound = true; document.addEventListener('keydown', (e) => { if (/INPUT|TEXTAREA|SELECT/.test((e.target || {}).tagName || '') || !document.getElementById('rvDecPanel') || !document.getElementById('rvDecPanel').offsetParent) return; if (e.key === '[') decStep(-1); else if (e.key === ']') decStep(1); }); }
+  }
+  function decStep(dir) {
+    const ids = R.listIds || []; if (!ids.length) return;
+    const i = window.ScanDecide.stepIndex(ids.map((id) => ({ id })), R.pane && R.pane.open ? R.pane.id : null, dir);
+    if (i >= 0) goToItem(ids[i]);
+  }
+  function decScanText() {
+    const s = DEC.scan; if (!s) return 'Chưa rà soát lần nào.';
+    const m = s.sum; return (s.done ? 'Xong ' : (s.stopped ? 'Đã dừng ' : (s.paused ? 'Tạm dừng ' : 'Đang rà '))) + s.i + '/' + s.list.length + ' · rất chắc ' + m.rat_chac + ' · chắc chắn ' + m.chac + ' · nên xem lại ' + m.xem + ' · thủ công ' + m.thu_cong + ' · xung đột ' + m.xung_dot + (m.loi ? ' · lỗi ' + m.loi : '');
+  }
+  async function runDecScan() {
+    if (!decReady()) { toast('Chưa nạp scan-match.js / scan-decide.js.', true); return; }
+    if (!state.rawData.length) { toast('Chưa tải danh sách xe từ Google Sheet.', true); return; }
+    if (DEC.scan && !DEC.scan.done && !DEC.scan.stopped) { toast('Đang rà soát — dùng nút Tạm dừng / Dừng.', true); return; }
+        try { decIndex(); } catch (e) { /* bỏ qua */ }
+        if (DEC.at && Date.now() - DEC.at > 30 * 60 * 1000) toast('⚠ Dữ liệu Sheet đang dùng nạp lúc ' + new Date(DEC.at).toLocaleTimeString() + ' — có thể đã cũ so với Sheet thật. Nên bấm «Rà soát với Google Sheet thật» để tải lại rồi rà soát.', true);   /*NP:P9-3*/
+    const list = R.items.filter((i) => viewCategory(computeView(i)) === 'orphan').map((it) => ({ id: it.id, it }));
+    DEC.scan = window.ScanDecide.newScan(list); const upd = () => { const e = document.getElementById('rvDecScanInfo'); if (e) e.textContent = decScanText(); };
+    await window.ScanDecide.runScan(DEC.scan, (e) => decideItem(e.it), decCfg(), { onProgress: upd });
+        try { await decAutoApply(DEC.scan.list); } catch (e) { console.warn('[scan-review] decAutoApply', e); }   /*NP:P8-7 chỉ chạy khi bật cả «Xác nhận nhanh» lẫn «Tự áp dụng»; mặc định không ghi gì lên Sheet*/
+    upd(); renderReview();
+  }
+  /* ---- người dùng sửa/chấp nhận → ghi nhớ nhầm lẫn, gợi ý «Áp dụng cho N phiếu tương tự» (xem trước, bỏ chọn, hoàn tác cả lô) ---- */
+  function applyPlateQuiet(x, raw) {
+    const rawT = String(raw || '').trim().toUpperCase();
+    x.bienSoRaw = rawT; x.bienSo = norm(rawT); x.plateEdited = true;
+    x.fieldChecked = {}; x.imgChecked = false; x.imgCheckedAt = null;
+    x.decisions = {}; x.source = {}; x.sheetEdits = {}; x.applied = {}; x.sheetOk = {}; x.fixed = {};
+    x.orphanDecision = null; x.orphanPushed = false; x.pushError = ''; x.done = false; x.dirty = false; x.review = 'chua_kiem'; x.result = '';
+  }
+  function showSimilarDialog(rows) {
+    return new Promise((resolve) => {
+      const ov = document.createElement('div'); ov.className = 'rv-sim-ov';
+      ov.innerHTML = '<div class="rv-sim"><b>Áp dụng cho ' + rows.length + ' phiếu tương tự?</b><div class="hint">Bỏ chọn dòng không muốn đổi. Không có gì tự áp dụng khi chưa bấm nút.</div>' +
+        rows.map((r, i) => '<label style="display:block;margin:4px 0"><input type="checkbox" data-i="' + i + '" checked> ' + escapeHtml(r.from) + ' → <b>' + escapeHtml(r.to) + '</b> <span class="hint">· ' + escapeHtml(r.why.join(', ')) + '</span></label>').join('') +
+        '<div style="margin-top:8px"><button type="button" class="btn btn-secondary btn-sm" data-ok="1">✅ Áp dụng đã chọn</button> <button type="button" class="btn btn-ghost btn-sm" data-ok="0">Không</button></div></div>';
+      ov.addEventListener('click', (e) => { const b = e.target.closest('[data-ok]'); if (!b) return; const out = b.dataset.ok === '1' ? [...ov.querySelectorAll('input[data-i]')].filter((c) => c.checked).map((c) => rows[Number(c.dataset.i)]) : []; ov.remove(); resolve(out); });
+      document.body.appendChild(ov);
+    });
+  }
+  async function decSuggestSimilar(it, dec, recs) {
+    const SD = window.ScanDecide, r0 = recs[0] || {};
+    const pending = R.items.filter((x) => x.id !== it.id && !x.done && !x.orphanSheet).map((x) => ({ id: x.id, ticket: SD.ticketFromItem(x), dec: decideItem(x) }));
+    const sim = SD.similarTickets(pending, { kind: r0.kind, from: r0.from, to: r0.to, idXe: dec.idXe || null, soKhung: SD.ticketFromItem(it).soKhung, soMay: SD.ticketFromItem(it).soMay }, it.id);
+    const rows = sim.map((s) => { const x = R.items.find((i) => i.id === s.id), d = decideItem(x), u = SD.topCandidates(d, decCfg())[0]; return u ? { id: s.id, from: x.bienSoRaw || '(trống)', to: u.bienSo, why: s.why } : null; }).filter(Boolean);
+    if (!rows.length) return;
+    const chosen = await showSimilarDialog(rows); if (!chosen.length) return;
+    const changes = [];
+    for (const r of chosen) {
+      const x = R.items.find((i) => i.id === r.id); if (!x) continue;
+      const before = clone(x), oldPlate = x.bienSo;
+      applyPlateQuiet(x, r.to); x.decReview = 'da_sua'; x.decSource = 'nguoi_dung'; x.decScore = decPeek(before) ? decPeek(before).diem : x.decScore;
+      await saveItem(x); decLog(x, before.bienSoRaw, x.bienSoRaw, 'ap_dung_tuong_tu');
+      changes.push({ id: x.id, before, after: clone(x) }); await recomputeLink(oldPlate); await recomputeLink(x.bienSo);
+    }
+    record('Áp dụng cho ' + changes.length + ' phiếu tương tự', changes);   // 1 bước «Quay lại bước trước» hoàn tác cả lô
+    toast('Đã áp dụng cho ' + changes.length + ' phiếu tương tự. Bấm «Quay lại bước trước» để hoàn tác cả lô.'); renderReview();
+  }
+  async function decChangePlate(it, after, review) {
+    const SD = window.ScanDecide, before = it.bienSoRaw || '', dec = decideItem(it), score = dec.diem;
+    await onEditPlate(it, after);
+    if (norm(it.bienSoRaw) !== norm(after)) return;                      // người dùng huỷ ở bước xác nhận
+    it.decReview = review; it.decSource = 'nguoi_dung'; it.decScore = score; await saveItem(it); decLog(it, before, it.bienSoRaw, 'nguoi_dung');
+    const recs = SD.recordsFromEdit('bienSo', before, after);
+    if (recs.length) { recs.forEach((r) => SD.learn(decMem(), r)); decSaveMem(); }
+    await decSuggestSimilar(it, dec, recs);
+  }
+  async function decAct(act, b, it) {
+    const dec = decideItem(it), mark = async (review, source) => { const bf = it.decReview || ''; it.decReview = review; it.decSource = source; it.decScore = dec.diem; await saveItem(it); decLog(it, bf, review, source); };
+    if (act === 'dec-pick' || (act === 'dec-accept' && b.dataset.plate)) {
+      const top = dec.idXe && (dec.ungVien || []).find((u) => u.id === dec.idXe);
+      await decChangePlate(it, b.dataset.plate, (act === 'dec-accept' || (top && top.bienSo === b.dataset.plate)) ? 'da_duyet' : 'da_sua');
+    } else if (act === 'dec-accept' || act === 'dec-orphan') {
+      await mutateThenMaybeApply(it, 'Ghi phiếu lạ (chờ «Cập nhật»)', undefined, async () => { it.orphanDecision = 'apply'; await mark(act === 'dec-accept' ? 'da_duyet' : 'da_sua', 'nguoi_dung'); });   /*NP:P8-6*/ // theo «Xác nhận nhanh = áp dụng luôn» như các nút CẢ XE; 1 bước lịch sử
+      rerenderCard(it);
+    } else if (act === 'dec-skip') {
+      await track(it, 'Bỏ qua quyết định', async () => { if (it.orphanDecision == null || it.orphanDecision === 'later') it.orphanDecision = 'skip'; await mark('bo_qua', 'nguoi_dung'); });
+      rerenderCard(it);
+    } else if (act === 'dec-refit') {
+      const card = document.querySelector('.rv-decision[data-id="' + CSS.escape(it.id) + '"]'); if (!card) return;
+      const val = (a) => { const n = card.querySelector('[data-act="' + a + '"]'); return n ? String(n.value || '').trim() : ''; };
+      const plate = val('dec-fix-plate'), kh = val('dec-fix-khung'), mc = val('dec-fix-may');
+      await track(it, 'Sửa số rồi khớp lại', async () => {
+        it.scanData = Object.assign({}, it.scanData, { soKhung: kh, soMay: mc });
+        if (it.datasetFill) { delete it.datasetFill.soKhung; delete it.datasetFill.soMay; }
+        await mark('da_sua', 'nguoi_dung');
+      });
+      if (norm(plate) !== norm(it.bienSoRaw || '')) { await decChangePlate(it, plate, 'da_sua'); return; }   // đổi biển: đối chiếu lại từ đầu (có xác nhận sẵn có)
+      rerenderCard(it);
+    }
+  }
   function plateSuggestHtml(v) {
     const it = v.it; if (v.found) return '';
+    if (decReady()) { try { return decisionBlock(it); } catch (e) { /* lỗi bộ máy mới → rơi về khối cũ bên dưới */ } }
     if (!it.bienSo) return '<div class="rv-sugg"><span class="hint">Chưa đọc được biển số — nhập biển vào ô trên, hệ thống sẽ tự tìm xe khớp trong danh sách.</span></div>';
     const cands = findPlateCandidates(it.bienSo);
     return `<div class="rv-sugg">${cands.length ? '<span class="hint">🔎 Không có «' + escapeHtml(it.bienSoRaw) + '» trong DS. Biển gần giống — bấm để chọn:</span> ' +
@@ -2858,9 +3138,10 @@ const ScanReview = (() => {
     syncStickyOffset();
     const scroller = document.querySelector('#scanReviewModal .modal-body'), keepTop = scroller ? scroller.scrollTop : 0;
     const views = R.items.map(computeView);
-    renderStats(views); buildCheckerSelect(views);
+    renderStats(views); buildCheckerSelect(views); try { renderDecPanel(views); } catch (e) { /* NP:P7-3 không làm hỏng việc vẽ danh sách */ }
     // --- danh sách ---
     const groups = buildGroups(views), list = groups.filter(g => groupPasses(g) && g.views.some(v => matchesSearch(v))).map(g => g.shown);   /*NP:P2-3*/ // mỗi nhóm = 1 thẻ (phiếu đang xem); phần dưới giữ nguyên vì list vẫn là mảng view
+    try { decSortList(list); } catch (e) { /* NP:P7-4 sắp xếp theo độ tin cậy (ca nghi nhất trước) khi người dùng chọn */ }
     R.listIds = list.map(v => v.it.id);
     const pages = Math.max(1, Math.ceil(list.length / R.pageSize));
     if (R.page > pages) R.page = pages;
@@ -4000,6 +4281,7 @@ const ScanReview = (() => {
       else if (act === 'quick-scan') await quickConfirm(it, 'scan');
       else if (act === 'quick-sign') await quickSign(it);
       else if (act === 'pick-plate') await onEditPlate(it, b.dataset.plate);
+      else if (['dec-accept', 'dec-pick', 'dec-orphan', 'dec-skip', 'dec-refit'].includes(act)) await decAct(act, b, it);   /*NP:P7-5*/
       else if (act === 'add-status') {
         const added = addStatus(scanValue(it, 'trangThaiXe'));
         if (added) { toast(`Đã thêm «${added}» vào danh sách Trạng thái xe.`); refreshMainTable(); }

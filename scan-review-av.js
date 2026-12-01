@@ -1056,6 +1056,10 @@
     else curCard.insertBefore(box, curCard.firstChild);
   }
   function injectOrphanOwnerMatches(cardEl) {
+    if (window.ScanDecide && window.ScanMatch) {   /*NP:P8-0*/ // đã có khối quyết định hợp nhất (tên chủ là 1 tín hiệu của decide) → bỏ khối vàng riêng
+      try { const old = cardEl && cardEl.querySelector && cardEl.querySelector('.rv-av-owner-matches'); if (old) old.remove(); } catch (e) { /* bỏ qua */ }
+      return;
+    }
     if (!cardEl || !cardEl.classList.contains('rv-orphan')) return;
     if (cardEl.querySelector('.rv-av-owner-matches')) return;
     const id = cardEl.dataset.id; if (!id) return;
