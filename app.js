@@ -551,7 +551,7 @@ function connectViaCsv(csvUrl, { silent = false } = {}) {
 //   Tầng 2 — nếu CẢ HAI đều báo «action chưa hỗ trợ» (thường do dự án còn nhiều hàm doPost trùng tên nên lệnh bị che mất),
 //            ghi qua GET: ?action=updateRow&data=<JSON>. doGet chỉ có 1 hàm duy nhất ở Code.gs nên không bị che.
 // Nhớ URL nào đã biết là «POST không nhận updateRow» (10 phút) để khỏi tốn 2 request thừa cho từng thay đổi.
-const WRITE_VIA_GET = new Set(['updateRow', 'appendRow', 'saveSettings', 'urPing']);   // các action ghi Sheet được phép đi đường GET
+const WRITE_VIA_GET = new Set(['updateRow', 'appendRow', 'saveSettings', 'urPing', 'readRow']);
 const GET_URL_MAX = 6000;                  // giới hạn an toàn độ dài URL; vượt thì tách payload theo từng cột
 const POST_BROKEN_MS = 10 * 60 * 1000;
 const _postBrokenAt = new Map();           // url -> thời điểm gần nhất thấy POST báo «action chưa hỗ trợ»
@@ -692,7 +692,7 @@ function matchKeyForRow(row) {
 function queueWritesAllowed() {
   return isWriteConnected() || (state.mode !== 'csv' && (localStorage.getItem(MODE_KEY) || 'gas') === 'gas');
 }
-function enqueueRowSync(row, updatesByHeader) {
+function enqueueRowSync(row, updatesByHeader, oldByHeader) {
   if (!queueWritesAllowed()) return;
   const mk = matchKeyForRow(row);
   if (!mk) {
@@ -700,6 +700,19 @@ function enqueueRowSync(row, updatesByHeader) {
     return;
   }
   enqueueSync(mk.header, mk.value, updatesByHeader, row._rowId);
+  // Gắn «giá trị cũ cần có trên Sheet» vào tác vụ vừa xếp/gộp (mỗi cột giữ giá trị cũ nhất)
+  const SG = window.SheetGuard;
+  if (SG && oldByHeader && Object.keys(oldByHeader).length) {
+    for (let i = syncQueue.length - 1; i >= 0; i--) {
+      const job = syncQueue[i];
+      if (job === syncCurrentJob) continue;
+      if (job.matchHeader === mk.header && job.matchValue === mk.value) {
+        job.expect = SG.mergeExpect(job.expect, oldByHeader);
+        persistSyncQueue();
+        break;
+      }
+    }
+  }
 }
 
 // Ghi một hoặc nhiều trường của 1 dòng ngược về Google Sheet (yêu cầu chế độ 'gas').
@@ -832,28 +845,41 @@ function persistSyncQueue() {
 // cùng 1 xe, vừa tránh 2 request cùng ghi 1 dòng chồng chéo nhau. Tác vụ đang
 // ở đầu hàng đợi và ĐANG được gửi đi (syncInFlight) thì KHÔNG gộp vào (để
 // không đổi nội dung 1 request đã bay đi), mà tạo tác vụ mới nối tiếp sau nó.
+var syncUndoScopes = new Map();   // rowId -> các cặp {from, to} đang được hoàn tác / làm lại
+function emitSyncEvent(detail) {
+  try { if (typeof window !== 'undefined' && window.dispatchEvent && typeof CustomEvent === 'function') window.dispatchEvent(new CustomEvent('qlx:sync', { detail })); } catch (_) { /* nhật ký lỗi không được chặn đồng bộ */ }
+}
 function enqueueSync(matchHeader, matchValue, updatesByHeader, rowId) {
+  const SJ = (typeof window !== 'undefined' && window.SyncJournal) || null;
   for (let i = syncQueue.length - 1; i >= 0; i--) {
     const job = syncQueue[i];
     if (job === syncCurrentJob) continue; // tác vụ đang gửi dở thì không đổi nội dung
     if (job.matchHeader === matchHeader && job.matchValue === matchValue) {
-      Object.assign(job.updates, updatesByHeader);
+      let cancelled = [];
+      if (SJ) cancelled = SJ.mergeJob(job, updatesByHeader, syncUndoScopes.get(rowId) || null).cancelled;
+      else Object.assign(job.updates, updatesByHeader);
       job.rowId = rowId;
       // Người dùng vừa sửa lại chính xe này: có thể đã sửa đúng chỗ gây lỗi -> mở khóa để thử gửi lại ngay
       if (job.blocked) { job.blocked = false; job.attempts = 0; }
+      if (!Object.keys(job.updates).length) syncQueue.splice(i, 1);   // đã hoàn tác hết -> không còn gì để gửi
       persistSyncQueue();
       updateSyncStatusBadge();
+      if (cancelled.length) emitSyncEvent({ kind: 'cancelled', rowId, cells: cancelled });
+      emitSyncEvent({ kind: 'queued' });
       processSyncQueue();
       return;
     }
   }
-  syncQueue.push({
+  const fresh = {
     id: 'sync_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
-    rowId, matchHeader, matchValue, updates: updatesByHeader,
+    rowId, matchHeader, matchValue, updates: Object.assign({}, updatesByHeader),
     attempts: 0, createdAt: Date.now(),
-  });
+  };
+  if (SJ) SJ.initJob(fresh);
+  syncQueue.push(fresh);
   persistSyncQueue();
   updateSyncStatusBadge();
+  emitSyncEvent({ kind: 'queued' });
   processSyncQueue(); // fire-and-forget, chạy nền
 }
 
@@ -884,11 +910,22 @@ async function processSyncQueue() {
       syncCurrentJob = job;
       updateSyncStatusBadge();
       try {
+        // Đọc lại Sheet thật: ô đã bị người khác/máy khác đổi so với giá trị app biết -> DỪNG, hỏi người dùng (không tự ghi đè)
+        const gd = await guardJobAgainstSheet(job);
+        if (!gd.ok) {
+          job.attempts = (job.attempts || 0) + 1;
+          job.lastError = gd.message; job.lastErrorAt = Date.now();
+          job.errCode = 'sheet_changed'; job.conflicts = gd.conflicts; job.blocked = true;
+          await persistSyncQueue();
+          emitSyncEvent({ kind: 'conflict', job: { id: job.id, rowId: job.rowId, conflicts: gd.conflicts } });
+          continue;
+        }
         const res = await gasWriteRequest({
           action: 'updateRow', matchHeader: job.matchHeader, matchValue: job.matchValue, updates: job.updates,
         });
         if (!res || res.ok === false) throw new Error((res && res.error) || 'Phản hồi không hợp lệ từ Apps Script.');
         const at = syncQueue.indexOf(job); if (at >= 0) syncQueue.splice(at, 1);   // chỉ xoá khi ghi THÀNH CÔNG
+        emitSyncEvent({ kind: 'written', job: { rowId: job.rowId, updates: { ...job.updates } } });
         await persistSyncQueue();
         syncRetryAttempt = 0; // thành công -> reset backoff về mức nhanh nhất cho lần lỗi sau (nếu có)
       } catch (err) {
@@ -915,6 +952,36 @@ async function processSyncQueue() {
     if (hadQueueBefore && !syncQueue.length) flashSyncDone();
     updateSyncStatusBadge();
   }
+}
+// Đọc lại Google Sheet THẬT và so với giá trị cũ app đã lưu cho tác vụ (job.expect). Lỗi đọc thì KHÔNG chặn (mạng lỗi đã có backoff).
+let _sheetSnap = { at: 0, data: null };
+let _readRowUnsupported = false;   // Apps Script bản cũ chưa có «readRow»: từ nay đọc cả Sheet (đặt lại khi tải lại trang)
+if (typeof window !== 'undefined' && window.addEventListener) {
+  window.addEventListener('qlx:sync', (e) => { if (e && e.detail && e.detail.kind === 'written') _sheetSnap = { at: 0, data: null }; });   // vừa ghi -> snapshot cũ không còn đúng
+}
+async function guardJobAgainstSheet(job) {
+  const SG = window.SheetGuard;
+  if (!SG || job.forceOverwrite || !job.expect || !Object.keys(job.expect).length) return { ok: true };
+  const c = SG.cfg();
+  if (!c.enabled) return { ok: true };
+  // Ưu tiên action «readRow» (chỉ đọc đúng 1 dòng, tìm dòng giống updateRow); Apps Script bản cũ chưa có thì đọc cả Sheet như trước
+  let r = null;
+  if (!_readRowUnsupported) {
+    try {
+      const rr = await gasWriteRequest({ action: 'readRow', matchHeader: job.matchHeader, matchValue: job.matchValue, columns: SG.columnsOf(job) });
+      if (rr && rr.ok !== false && rr.values && typeof rr.values === 'object') r = SG.checkRow(job, rr.values);
+      else if (rr && rr.ok === false && /row not found|column not found|không tìm thấy/i.test(String(rr.error || ''))) return { ok: true };   // không thấy dòng: để updateRow báo lỗi đúng như cũ
+      else _readRowUnsupported = true;   // phản hồi cũ (Unknown action / không có values)
+    } catch (e) { return { ok: true, unread: true }; }   // không đọc được → không chặn (mất mạng đã có backoff)
+  }
+  if (!r) {
+    try {
+      if (!_sheetSnap.data || Date.now() - _sheetSnap.at > c.cacheMs) _sheetSnap = { at: Date.now(), data: await gasRequest(state.gasUrl, null) };
+    } catch (e) { return { ok: true, unread: true }; }
+    r = SG.checkJob(job, _sheetSnap.data);
+  }
+  if (r.status !== 'conflict') return { ok: true };
+  return { ok: false, conflicts: r.conflicts, message: SG.describe(r.conflicts) };
 }
 function scheduleSyncRetry() {
   if (syncRetryTimer) return;
@@ -976,9 +1043,21 @@ window.SyncQueueAPI = {
     persistSyncQueue(); syncRetryAttempt = 0; if (syncRetryTimer) { clearTimeout(syncRetryTimer); syncRetryTimer = null; }
     updateSyncStatusBadge(); processSyncQueue();
   },
+  forceWrite(id) {   // người dùng chọn «ghi đè Sheet»: bỏ kiểm giá trị cũ cho tác vụ này rồi gửi
+    const j = syncQueue.find(x => x.id === id); if (!j || j === syncCurrentJob) return false;
+    j.forceOverwrite = true; j.blocked = false; j.attempts = 0; j.conflicts = null;
+    persistSyncQueue(); updateSyncStatusBadge(); processSyncQueue(); return true;
+  },
   drop(id) {   // bỏ thay đổi khỏi hàng đợi (giá trị cục bộ giữ nguyên, chỉ không lên Sheet nữa)
     const j = syncQueue.find(x => x.id === id); if (!j || j === syncCurrentJob) return false;
-    syncQueue.splice(syncQueue.indexOf(j), 1); persistSyncQueue(); updateSyncStatusBadge(); return true;
+    syncQueue.splice(syncQueue.indexOf(j), 1); persistSyncQueue(); updateSyncStatusBadge();
+    emitSyncEvent({ kind: 'dropped', job: { id: j.id, rowId: j.rowId, createdAt: j.createdAt, updates: { ...j.updates } } });
+    return true;
+  },
+  // Hoàn tác / làm lại 1 dòng: trong lúc chạy write(), giá trị còn chờ gửi mà bị đảo sẽ được HUỶ khỏi hàng đợi
+  async cancelByRow(rowId, pairs, write) {
+    syncUndoScopes.set(rowId, pairs || []);
+    try { return await write(); } finally { syncUndoScopes.delete(rowId); }
   },
 };
 // Nhấp nháy "✅ Đã đồng bộ xong" trong vài giây khi hàng đợi vừa được xử lý
@@ -3372,6 +3451,12 @@ async function updateSingleRowFields(row, fieldUpdates) {
   });
 
   // 1) Cập nhật ngay trong bộ nhớ (áp dụng cả khi đang ở chế độ chỉ đọc CSV).
+  // Chụp giá trị TRƯỚC khi ghi: dùng để kiểm Google Sheet thật còn đúng giá trị này không trước khi ghi đè (sheet-guard.js)
+  const _oldByHeader = {};
+  Object.keys(fieldUpdates).forEach(key => {
+    const f = FIELD_MAP.find(f => f.key === key);
+    if (f) _oldByHeader[f.header] = row[key];
+  });
   Object.assign(row, fieldUpdates);
   // 2) Lưu ngay xuống IndexedDB (debounce nhẹ bên trong) — không mất dữ liệu
   //    nếu đóng trình duyệt/mất mạng ngay sau khi vừa nhập.
@@ -3380,7 +3465,7 @@ async function updateSingleRowFields(row, fieldUpdates) {
   saveNoteFor(getEffectiveOwnerKey(row), { status: row.trangThaiXe, text: row.ghiChu });
   // 4) Đồng bộ NGẦM lên Google Sheet nếu đang kết nối 2 chiều — fire-and-forget,
   //    có hàng đợi lưu bền + tự thử lại (xem enqueueSync/processSyncQueue).
-  enqueueRowSync(row, updatesByHeader);
+  enqueueRowSync(row, updatesByHeader, _oldByHeader);
   return true;
 }
 

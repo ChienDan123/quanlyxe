@@ -142,6 +142,56 @@ function updateRowAction_(data) {
   } finally { lock.releaseLock(); }
 }
 
+/* ------------------------------ readRow ------------------------------ */
+/** Đọc GIÁ TRỊ HIỆN TẠI của vài cột trên đúng 1 dòng (tìm dòng giống hệt updateRow). CHỈ ĐỌC, không ghi gì.
+ *  data = { matchHeader, matchValue, columns: ['Chủ xe', …], sheetName?, extraHeader?, extraValue? }
+ *  Trả { ok, row, sheet, values: { 'Chủ xe': … }, missing: [cột không có trên Sheet] }.
+ *  Dùng getValues() (cùng kiểu với action=read) để web so sánh giá trị cũ đúng, không lệch do định dạng hiển thị. */
+function readRowAction_(data) {
+  var matchHeader = String(data.matchHeader || '').trim();
+  var matchValue = String(data.matchValue == null ? '' : data.matchValue).trim();
+  var columns = Array.isArray(data.columns) ? data.columns : [];
+  if (!matchHeader || !matchValue) return { ok: false, error: 'Thiếu matchHeader / matchValue.' };
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheets = ur_candidates_(ss, data.sheetName);
+    if (!sheets.length) return { ok: false, error: 'Không tìm thấy tab dữ liệu (sheet not found).' };
+    var sawHeader = false, key = ur_key_(matchHeader, matchValue);
+    for (var s = 0; s < sheets.length; s++) {
+      var sh = sheets[s], lastCol = sh.getLastColumn(), lastRow = sh.getLastRow();
+      if (lastCol < 1 || lastRow < 1) continue;
+      var headers = sh.getRange(1, 1, 1, lastCol).getValues()[0].map(ur_norm_);
+      var colOf = function (h) { return headers.indexOf(ur_norm_(h)) + 1; };
+      var mCol = colOf(matchHeader);
+      if (!mCol) continue;
+      sawHeader = true;
+      if (lastRow < 2) continue;
+      var vals = sh.getRange(2, mCol, lastRow - 1, 1).getDisplayValues(), row = 0;
+      var eCol = data.extraHeader ? colOf(data.extraHeader) : 0, eKey = String(data.extraValue == null ? '' : data.extraValue).trim().toLowerCase();
+      var eVals = (eCol && eKey) ? sh.getRange(2, eCol, lastRow - 1, 1).getDisplayValues() : null;
+      for (var i = 0; i < vals.length; i++) {
+        if (ur_key_(matchHeader, vals[i][0]) !== key) continue;
+        if (!row) row = i + 2;
+        if (!eVals) break;
+        if (String(eVals[i][0]).trim().toLowerCase() === eKey) { row = i + 2; break; }
+      }
+      if (!row) continue;
+      var raw = sh.getRange(row, 1, 1, lastCol).getValues()[0], values = {}, missing = [];
+      columns.forEach(function (h) {
+        var c = colOf(h);
+        if (!c) { missing.push(h); return; }
+        values[h] = raw[c - 1] == null ? '' : raw[c - 1];
+      });
+      return { ok: true, row: row, sheet: sh.getName(), values: values, missing: missing };
+    }
+    return { ok: false, error: sawHeader
+      ? 'Không tìm thấy dòng có ' + matchHeader + ' = ' + matchValue + ' (row not found).'
+      : 'Không tìm thấy cột khớp "' + matchHeader + '" trên Sheet (column not found).' };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+}
+
 /** appendRow: thêm 1 dòng mới cuối Sheet. data.row = { 'Tiêu đề cột': giá trị, … } (khớp tiêu đề không phân biệt hoa/thường, dấu) */
 function appendRowAction_(data) {
   var lock = LockService.getScriptLock();
@@ -182,6 +232,7 @@ function ur_dispatch_(data) {
   switch (action) {
     case 'updateRow':    return updateRowAction_(data);
     case 'appendRow':    return appendRowAction_(data);
+    case 'readRow':      return readRowAction_(data);   // chỉ đọc 1 dòng: web dùng để so giá trị Sheet thật trước khi ghi đè
     case 'saveSettings': return saveSettingsAction_(data);
     case 'write': {      // tương thích Code.gs cũ (ghi 1 ô)
       var sh = SpreadsheetApp.getActive().getSheetByName(data.sheet || 'Sheet1');
@@ -189,7 +240,7 @@ function ur_dispatch_(data) {
       sh.getRange(data.row, data.col).setValue(data.value);
       return { ok: true };
     }
-    case 'urPing':       return { ok: true, urVersion: UR_VERSION, scanDispatch: typeof scanDispatch_ === 'function', actions: ['updateRow', 'appendRow', 'saveSettings', 'write'] };
+    case 'urPing':       return { ok: true, urVersion: UR_VERSION, scanDispatch: typeof scanDispatch_ === 'function', actions: ['updateRow', 'appendRow', 'saveSettings', 'readRow', 'write'] };
   }
   return null;
 }

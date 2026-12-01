@@ -108,7 +108,20 @@ const SyncIssues = (() => {
   const changesHtml = (job) => Object.keys(job.updates || {}).map((h) =>
     `<li><b>${esc(h)}</b> → <span class="si-val">${esc(clip(job.updates[h], 90)) || '<i>(để trống)</i>'}</span></li>`).join('') || '<li><i>(không có nội dung)</i></li>';
 
+  // Google Sheet thật đã bị đổi từ nơi khác so với giá trị app biết (sheet-guard.js): không tự ghi đè, hỏi người dùng
+  const SHEET_CHANGED = { kind: 'user', code: 'sheet_changed', title: 'Google Sheet đã bị đổi từ nơi khác — chưa ghi đè',
+    hint: 'Ô trên Sheet khác với giá trị mà máy này tưởng đang có. App dừng lại để không đè lên thay đổi của người khác.',
+    steps: ['Xem bảng «Khác biệt» bên dưới: Sheet đang là gì · máy này tưởng là gì · sắp ghi gì.',
+      'Muốn giữ giá trị trên Sheet: bấm «Bỏ thay đổi này» (giá trị trên máy sẽ trở về như Sheet sau khi tải lại).',
+      'Muốn dùng giá trị của máy này: bấm «Ghi đè Google Sheet». Dự phòng: Google Sheet → Tệp → Lịch sử phiên bản.'] };
+  function conflictHtml(job) {
+    const cs = (job.conflicts || []);
+    if (!cs.length || job.errCode !== 'sheet_changed') return '';
+    return '<div class="si-sec">Khác biệt với Google Sheet thật:</div><table class="si-conf"><tr><th>Cột</th><th>Sheet đang là</th><th>Máy tưởng là</th><th>Sắp ghi</th></tr>'
+      + cs.map((x) => `<tr><td>${esc(x.header)}</td><td>${esc(clip(x.actual, 60))}</td><td>${esc(clip(x.expected, 60))}</td><td>${esc(clip(x.wanted, 60))}</td></tr>`).join('') + '</table>';
+  }
   function classOf(job) {
+    if (job.errCode === 'sheet_changed' && job.blocked) return SHEET_CHANGED;
     // Tác vụ chưa lỗi lần nào -> chưa có phân loại; còn lại phân loại lại từ nội dung lỗi (luật có thể đã được cập nhật)
     if (!job.attempts) return null;
     return classify(job.lastError, job.attempts);
@@ -119,10 +132,11 @@ const SyncIssues = (() => {
     const err = job.lastError ? `<details class="si-raw"><summary>Nội dung lỗi nguyên văn</summary><pre>${esc(job.lastError)}</pre></details>` : '';
     return `<div class="si-card si-${kind}" data-job="${esc(job.id)}">
       <div class="si-head"><b>🚗 ${esc(titleOf(job))}</b><span class="si-meta">${job.attempts ? 'đã thử ' + job.attempts + ' lần · lần cuối ' + fmtTime(job.lastErrorAt) : 'đang chờ gửi'}</span></div>
-      <div class="si-sec">Thay đổi cần ghi lên Sheet:</div><ul class="si-changes">${changesHtml(job)}</ul>
+      <div class="si-sec">Thay đổi cần ghi lên Sheet:</div><ul class="si-changes">${changesHtml(job)}</ul>${conflictHtml(job)}
       ${c ? `<div class="si-err"><b>${esc(c.title)}</b><div>${esc(c.hint || '')}</div></div>${steps}${err}` : ''}
       <div class="si-actions">
         <button type="button" class="btn btn-primary btn-sm" data-si="retry" ${busy ? 'disabled' : ''}>🔁 ${kind === 'user' ? 'Thử lại sau khi đã xử lý' : 'Thử ngay'}</button>
+        ${job.errCode === 'sheet_changed' && job.blocked ? `<button type="button" class="btn btn-danger btn-sm" data-si="force" ${busy ? 'disabled' : ''} title="Ghi đè giá trị đang có trên Google Sheet bằng giá trị của máy này">⚠ Ghi đè Google Sheet</button>` : ''}
         <button type="button" class="btn btn-ghost btn-sm si-drop" data-si="drop" ${busy ? 'disabled' : ''} title="Bỏ thay đổi này khỏi hàng đợi (giá trị vẫn hiện trên máy này nhưng sẽ không lên Sheet)">🗑 Bỏ thay đổi này</button>
         ${busy ? '<span class="hint">đang gửi…</span>' : ''}
       </div></div>`;
@@ -155,7 +169,10 @@ const SyncIssues = (() => {
   async function onClick(e) {
     const t = e.target.closest('[data-si]'); if (!t || !API()) return;
     const act = t.dataset.si, card = t.closest('[data-job]'), id = card && card.dataset.job;
-    if (act === 'retry' && id) { API().retry(id); toast('Đang thử gửi lại…'); }
+    if (act === 'force' && id) {
+      if (!confirm('Ghi đè giá trị đang có trên Google Sheet bằng giá trị của máy này?\n\nGiá trị hiện trên Sheet (do người hoặc máy khác sửa) sẽ bị thay. Dự phòng: Google Sheet → Tệp → Lịch sử phiên bản.')) return;
+      API().forceWrite(id); toast('Đang ghi đè lên Google Sheet…');
+    } else if (act === 'retry' && id) { API().retry(id); toast('Đang thử gửi lại…'); }
     else if (act === 'drop' && id) {
       if (!confirm('Bỏ thay đổi này khỏi hàng đợi?\n\nGiá trị vẫn hiện trên máy này nhưng sẽ KHÔNG được ghi lên Google Sheet (khi tải lại dữ liệu từ Sheet sẽ trở về giá trị cũ).')) return;
       API().drop(id); toast('Đã bỏ thay đổi khỏi hàng đợi.');

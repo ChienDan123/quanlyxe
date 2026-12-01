@@ -23,7 +23,7 @@
   const goToItem          = R && R.goToItem;
   const setFocus          = R && R.setFocus;
   const renderReview      = R && R.renderReview;
-  const record            = R && R.record;
+  const record            = R && R.record ? (label, changes) => R.record(label, changes, { source: 'AI_KIEM' }) : undefined;   /*AL:P2*/ // mọi bước ghi từ scan-recheck.js là AI kiểm → không nằm trong luồng «Quay lại» mặc định
   const clone             = R && R.clone;
   const markFieldsChecked = R && R.markFieldsChecked;
   // updateSingleRowFields: KHÔNG capture — resolve động để wrapUpdateRow (scan-review-av.js, nạp sau) có tác dụng
@@ -1266,8 +1266,13 @@
           const cmp = await aiCompareItem(it, { onStatus: say, priority: 'low' });
           _uiDo('called', String(it.bienSoRaw || ''));
           const cur = normItem((await DB.dbGet(ST_ITEMS, it.id)) || it);   // bản mới nhất (người dùng có thể đã sửa trong lúc chờ Gemini)
-          const r = await aiApplyCertain(cur, cmp, prog.lan);
-          prog.certain += r.certain; prog.unc += r.uncertain;
+          /*AL:P2*/ // Kết quả AI trả muộn (kể cả quá tải rồi thử lại): phiếu đã đổi phiên bản trong lúc chờ → bỏ, không đè quyết định người dùng
+          const gd = window.ActionLog ? window.ActionLog.guardAiResult({ version: cur.updatedAt, userLocked: false }, it.updatedAt, { agree: true }) : { apply: true };
+          if (!gd.apply) { say(`Bỏ kết quả AI cho ${it.bienSoRaw || '(không biển)'}: phiếu đã được đổi trong lúc chờ.`); }
+          else {
+            const r = await aiApplyCertain(cur, cmp, prog.lan);
+            prog.certain += r.certain; prog.unc += r.uncertain;
+          }
         } catch (e) {
           const kind = e && e.kind;
           if (kind === 'quota' || kind === 'nokey' || kind === 'nomodel' || kind === 'cancelled') {   // lỗi hạ tầng: dừng, tự thử lại sau

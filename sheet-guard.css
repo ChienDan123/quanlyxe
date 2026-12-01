@@ -1,0 +1,7 @@
+/* sheet-guard.css — giao diện bảng «Khác biệt với Google Sheet thật» và nút ghi đè trong bảng lỗi đồng bộ. Chỉ áp trong #syncIssuesModal để không đụng nút/bảng khác. */
+#syncIssuesModal .si-conf { border-collapse: collapse; width: 100%; margin: 4px 0 8px; font-size: 12.5px; }
+#syncIssuesModal .si-conf th, #syncIssuesModal .si-conf td { border: 1px solid #e2e8f0; padding: 3px 6px; text-align: left; vertical-align: top; word-break: break-word; }
+#syncIssuesModal .si-conf th { background: #f8fafc; }
+#syncIssuesModal .si-actions .btn-danger { background: #dc2626; border: 1px solid #b91c1c; color: #fff; }
+#syncIssuesModal .si-actions .btn-danger:hover:not(:disabled) { background: #b91c1c; }
+#syncIssuesModal .si-actions .btn-danger:disabled { opacity: .5; cursor: not-allowed; }

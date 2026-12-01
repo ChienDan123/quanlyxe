@@ -314,14 +314,22 @@ const ScanReview = (() => {
       if (kind === 'active' || kind === 'bought') return { role: ROLE.BUYER, why: nm.why + ' + tình trạng «' + (kind === 'bought' ? 'mua chưa sang tên' : 'đang hoạt động') + '»', conf: nm.conf };
       return U('mâu thuẫn: người khác với chủ xe nhưng ghi «đã bán»');
     }
-    const _roleMemo = new WeakMap();
+    /*AL:P6*/ // Biển trên phiếu ≠ biển xe: chỉ trùng tên chủ / CCCD không đủ → hạ mạnh độ tin cậy, tối đa mức «Nên xem lại» (vai trò = Chưa rõ)
+        function capRoleByPlate(it, row, r) {
+          const PG = window.PlateGuard; if (!PG || !row || !it) return r;
+          const cmp = PG.comparePlates(row.bienSo, it.bienSoRaw || it.bienSo);
+          if (cmp.level !== 'DIFFERENT') return r;
+          const sc = PG.scoreConfidence((r.conf || 0) / 100, { plateLevel: 'DIFFERENT', ownerMatch: r.role !== ROLE.UNK });
+          return { role: ROLE.UNK, why: cmp.message + ' — chỉ trùng tên chủ, nên xem lại' + (r.why ? ' (' + r.why + ')' : ''), conf: Math.round(sc.score * 100) };
+        }
+        const _roleMemo = new WeakMap();
     function roleInfo(it) {
       if (!it) return { role: '', why: '', conf: 0, by: '' };
       if (it.roleBy === 'user' && it.role) return { role: it.role, why: it.roleWhy || 'Người dùng chọn', conf: 100, by: 'user' };   // vai trò người dùng chọn: KHOÁ, AI không đổi lại
       const row = (it.bienSo ? (dsIndex().get(it.bienSo) || []) : [])[0] || null, sd = it.scanData || {};
-      const sig = [row && row.chuXe, row && row.cccd, sd.chuPhieu, sd.chuXe, sd.cccd, sd.partyCccd, sd.statusRaw, sd.tinhTrangGoc, sd.statusCode, sd.tinhTrangCode].join('\u0001');
+      const sig = [row && row.chuXe, row && row.cccd, row && row.bienSo, it.bienSoRaw, sd.chuPhieu, sd.chuXe, sd.cccd, sd.partyCccd, sd.statusRaw, sd.tinhTrangGoc, sd.statusCode, sd.tinhTrangCode].join('\u0001');
       const m = _roleMemo.get(it); if (m && m.sig === sig) return m.res;
-      const r = decideRole(it, row), res = { role: r.role, why: r.why, conf: r.conf, by: 'ai' };
+      const r = capRoleByPlate(it, row, decideRole(it, row)), res = { role: r.role, why: r.why, conf: r.conf, by: 'ai' };
       _roleMemo.set(it, { sig, res });
       return res;
     }
@@ -2791,8 +2799,8 @@ const ScanReview = (() => {
         views.push(computeView(x));
       }
       if (!views.length) return 0;
-      await applyViews(views, 'Đang áp dụng', undefined, before);
-      toast('Đã tự áp dụng ' + views.length + ' phiếu lạ mức «Chắc chắn». Bấm «Quay lại bước trước» để hoàn tác.');
+      await applyViews(views, 'Đang áp dụng', undefined, before, { auto: true });
+      toast('Đã tự áp dụng ' + views.length + ' phiếu lạ mức «Chắc chắn» (nguồn «Quy tắc tự động»). Mở «Lịch sử» để hoàn tác, hoặc bật «Quay lại cả bước của AI» rồi bấm Quay lại.');
       return views.length;
     }
     function decideShown(it) {   /*NP:P8-5*/
@@ -2967,6 +2975,14 @@ const ScanReview = (() => {
   async function onEditPlate(it, raw) {
     const rawT = String(raw || '').trim().toUpperCase(), plate = norm(rawT), oldPlate = it.bienSo;
     if (plate === it.bienSo && rawT === (it.bienSoRaw || '')) return;
+    if (!it.ticketPlateOrig) it.ticketPlateOrig = it.bienSoRaw || '';   /*AL:P6*/ // giữ biển GỐC trên phiếu trước khi bị ghi đè bằng biển xe đích
+    if (plate && window.PlateGuard && !(window.__plateGateSkip)) {   /*AL:P6*/ // chặn gán vào xe có biển khác hẳn biển trên phiếu
+      const tgt = (dsIndex().get(plate) || [])[0];
+      if (tgt) {
+        const g = window.PlateGuard.guardApply({ plate: it.ticketPlateOrig, plateConf: ticketInfoOf(it).plateConf }, tgt.bienSo, {});
+        if (g.needConfirm && !(await plateGate([{ it: Object.assign({}, it, { bienSoRaw: it.ticketPlateOrig }), row: tgt, found: true }]))) { rerenderCard(it); return; }
+      }
+    }
     if (it.done && !confirm('Mục này đã được áp dụng cho biển «' + (it.bienSoRaw || '?') + '». Đổi biển số sẽ đối chiếu lại từ đầu (dữ liệu đã ghi trước đó KHÔNG tự hoàn tác — dùng «Quay lại bước trước» nếu cần). Tiếp tục?')) { rerenderCard(it); return; }
     // Phiếu lạ ĐÃ ghi thành hàng mới trên Sheet mà nay đổi sang biển khác -> hàng đó thành thừa, phải xóa (nếu trùng xe có sẵn thì chuyển dữ liệu trước)
     const staleRef = (it.orphanSheet && it.orphanSheetPlateRaw && norm(it.orphanSheetPlateRaw) !== plate)
@@ -3045,6 +3061,7 @@ const ScanReview = (() => {
         <label class="rv-plate-edit" title="Sửa biển số nếu scan sai — hệ thống tự tìm xe khớp trong danh sách">🚗 <input type="text" class="rv-edit rv-plate-input" data-act="edit-plate" data-id="${escapeHtml(it.id)}" value="${escapeHtml(it.bienSoRaw || '')}" placeholder="Nhập biển số" autocomplete="off"></label> ${badges.join(' ')}
         <span class="hint rv-src">${escapeHtml(it.sheetLabel)}${it.scanData.tinhTrangGoc ? ' · trên phiếu: “' + escapeHtml(it.scanData.tinhTrangGoc) + '”' : ''}</span>
         <span class="rv-card-actions">
+          ${(v.found && groupMembers(it).length > 1) ? `<button type="button" class="btn btn-ghost btn-sm" data-act="plate-split" data-id="${escapeHtml(it.id)}" title="Tách phiếu này khỏi xe đang xem">✂ Tách phiếu khỏi xe này</button><button type="button" class="btn btn-ghost btn-sm" data-act="plate-move" data-id="${escapeHtml(it.id)}" title="Chuyển phiếu sang xe khác">↪ Chuyển sang xe khác</button>` : ''}
           <button type="button" class="btn btn-ghost btn-sm" data-act="rescan" data-id="${escapeHtml(it.id)}" title="Gọi lại Gemini đọc lại ảnh phiếu, so với lần quét trước (ô khác được tô màu) rồi chọn dùng kết quả nào">🔄 Quét lại</button>
           <button type="button" class="btn btn-ghost btn-sm" data-act="view" data-id="${escapeHtml(it.id)}" title="Mở ảnh phiếu cạnh bảng so sánh để vừa xem vừa sửa">📷 Xem ảnh phiếu</button>
           <button type="button" class="btn btn-secondary btn-sm" data-act="apply-one" data-id="${escapeHtml(it.id)}" ${!state.rawData.length ? 'disabled' : ''}>✅ Áp dụng xe này</button>
@@ -3213,30 +3230,362 @@ const ScanReview = (() => {
   const findRow = (rowId) => state.rawData.find(r => r._rowId === rowId);
   const labelOf = (k) => (SPECS.concat(PARTY_ALL_SPECS).find(sp => sp.key === k) || {}).label || (isCustomKey(k) ? (cfDefName(k) || k) : k);
   const cfDefName = (k) => { const d = cfLoadDefs().find(x => x.key === k); return d ? d.header : ''; };
+  /*AL:HIST*/ // ===== Nhật ký hành động ↔ ngăn xếp hoàn tác HIST: AI tách khỏi Quay lại, nhãn nút, xung đột, hộp xác nhận 2 bước, lịch sử bền =====
+  const AI_SRC = 'AI_KIEM';
+  const isAutoSrc = (s) => s === 'AI_KIEM' || s === 'QUY_TAC_TU_DONG' || s === 'DONG_BO';
+  const ALCFG = (() => {
+    try { return window.ActionLog.mergeConfig(JSON.parse(localStorage.getItem('qlx_alog_cfg') || '{}')); }
+    catch (_) { return { maxRecords: 5000, maxDays: 90, toastSeconds: 8, bulkConfirmMin: 5, aiBackUndo: false }; }
+  })();
+  const ALOG_KEY = 'actionLog';
+  let ALOG = null, _alSaveT = 0;
+  const DIFF_SKIP = new Set(['updatedAt', 'createdAt', 'imgCheckedAt', 'partyDoneAt', 'recheck', 'aiTag', 'decScore']);
+  const LOG_TYPE_RULES = [
+    ['GHI_PHIEU_LA', ['phiếu lạ']],
+    ['CHON_CA_XE', ['cả xe', 'phiếu đúng', 'sheet đúng', 'dữ liệu từ phiếu', 'google sheet đúng']],
+    ['DA_KIEM_ANH', ['đã kiểm', 'đối chiếu ảnh', 'kiểm với ảnh']],
+    ['DOI_TRANG_THAI', ['trạng thái']],
+    ['CHINH_KHUNG', ['khung']],
+    ['KY_CAM_KET', ['cam kết', 'ký']],
+    ['XOA_PHIEU_THUA', ['xóa', 'xoá', 'phiếu thừa']],
+    ['GAN_PHIEU', ['áp dụng', 'gán', 'biển', 'chuyển', 'tách']]
+  ];
+  const alPad = (n) => (n < 10 ? '0' : '') + n;
+  const alTime = (ts) => { const d = new Date(ts); return alPad(d.getHours()) + ':' + alPad(d.getMinutes()) + ':' + alPad(d.getSeconds()); };
+  const ticketInfoOf = (it) => ({ plate: (it && it.bienSoRaw) || '', plateConf: (it && it.scanData && typeof it.scanData.conf === 'number') ? it.scanData.conf : undefined });
+  const carsOf = () => (state.rawData || []).map((r) => ({ plate: r.bienSo, vin: r.soKhung, engine: r.soMay, owner: r.chuXe }));
+
+  function alStore() {
+    if (!ALOG && window.ActionLog) { ALOG = window.ActionLog.createStore(ALCFG); alLoad(); }
+    return ALOG;
+  }
+  function alSave() {
+    clearTimeout(_alSaveT);
+    _alSaveT = setTimeout(() => {
+      try { if (ALOG && typeof idbSet === 'function') idbSet('actionLog', window.ActionLog.exportJSON(ALOG)).catch(() => {}); } catch (_) { /* bỏ qua */ }
+    }, 600);
+  }
+  async function alLoad() {
+    try {
+      if (typeof idbGet !== 'function' || !ALOG) return;
+      const txt = await idbGet(ALOG_KEY); if (!txt) return;
+      window.ActionLog.importJSON(ALOG, typeof txt === 'string' ? txt : JSON.stringify(txt));
+      window.ActionLog.prune(ALOG);
+    } catch (_) { /* nhật ký cũ hỏng: bỏ qua, vẫn ghi mới */ }
+  }
+
+  function logType(e) {
+    const AL = window.ActionLog;
+    if (e && e.type && AL && AL.TYPE_LABEL[e.type]) return e.type;
+    const l = String((e && e.label) || '').toLowerCase();
+    for (const rule of LOG_TYPE_RULES) { if (rule[1].some((k) => l.indexOf(k) >= 0)) return rule[0]; }
+    return 'SUA_TRUONG';
+  }
+
+  // So 2 bản chụp mục: trả [{path, before, after}] (trường lồng 1 cấp được tách: decisions.chuXe …)
+  function diffItem(a, b) {
+    const out = [], A = a || {}, B = b || {};
+    const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
+    const nz = (v) => (v === undefined ? null : v);
+    const same = (x, y) => JSON.stringify(nz(x)) === JSON.stringify(nz(y));
+    new Set(Object.keys(A).concat(Object.keys(B))).forEach((k) => {
+      if (DIFF_SKIP.has(k)) return;
+      const x = A[k], y = B[k];
+      if (same(x, y)) return;
+      if (isObj(x) || isObj(y)) {
+        new Set(Object.keys(isObj(x) ? x : {}).concat(Object.keys(isObj(y) ? y : {}))).forEach((s) => {
+          const xv = isObj(x) ? x[s] : undefined, yv = isObj(y) ? y[s] : undefined;
+          if (!same(xv, yv)) out.push({ path: k + '.' + s, before: nz(xv), after: nz(yv) });
+        });
+      } else out.push({ path: k, before: nz(x), after: nz(y) });
+    });
+    return out;
+  }
+
+  // Mỗi bước HIST → 1 bản ghi nhật ký (nhiều phiếu → mỗi phiếu 1 bản ghi, chung batchId = id bước HIST)
+  function logPush(e) {
+    const AL = window.ActionLog, st = alStore(); if (!AL || !st || !e) return;
+    try {
+      const PG = window.PlateGuard, type = logType(e), src = e.source || 'NGUOI_DUNG';
+      const mk = (c, id, batchId) => {
+        const it = c.after || c.before || {}, key = String(c.id || it.id || '?').replace(/\./g, '_');
+        const ch = diffItem(c.before, c.after).map((d) => ({ path: key + '.' + d.path, before: d.before, after: d.after }));
+        const rb = c.rowBefore || {}, ra = c.rowAfter || {};
+        Object.keys(Object.assign({}, rb, ra)).forEach((k) => {
+          const x = rb[k] === undefined ? null : rb[k], y = ra[k] === undefined ? null : ra[k];
+          if (JSON.stringify(x) !== JSON.stringify(y)) ch.push({ path: 'row' + (c.rowId || '') + '.' + k, before: x, after: y });
+        });
+        const fromCar = String((c.before && c.before.bienSo) || ''), toCar = String((c.after && c.after.bienSo) || '');
+        const tp = String(it.bienSoRaw || ''), sd = it.scanData || {};
+        let bad = false;
+        if (PG && toCar && tp) bad = PG.comparePlates(toCar, tp, { conf: typeof sd.conf === 'number' ? sd.conf : undefined }).level === 'DIFFERENT';
+        AL.append(st, { id: id, ts: e.ts, source: src, actor: e.actor, type: type, ticketId: String(it.scanId || '').slice(0, 8), fileName: it.sheetLabel || '',
+          ticketPlate: tp, fromCar: fromCar, toCar: toCar, changes: ch, batchId: batchId, plateMismatch: bad, linkedTo: e.linkedTo || null, reason: e.label || '',
+          extra: { itemId: c.id || it.id || '', sheet: !!(c.rowBefore || c.rowAfter), label: e.label || '' } });
+      };
+      const cs = e.changes || [];
+      if (cs.length <= 1) mk(cs[0] || {}, e.id, null);
+      else cs.forEach((c, i) => mk(c, e.id + '#' + i, e.id));
+      AL.prune(st); alSave();
+    } catch (err) { console.warn('[scan-review] ghi nhật ký lỗi', err); }
+  }
+
+  // Quay lại / Tới bước sau mặc định chỉ đi qua bước của NGƯỜI DÙNG; bật HIST.aiBack mới đi qua cả bước AI / quy tắc tự động
+  const histPick = (list) => { for (let i = list.length - 1; i >= 0; i--) { if (HIST.aiBack || !isAutoSrc(list[i].source)) return i; } return -1; };
+
+  function histDesc(e) {
+    const cs = (e && e.changes) || [], c = cs[0] || {}, it = c.after || c.before || {};
+    const parts = [String((e && e.label) || '')];
+    if (cs.length > 1) parts.push(cs.length + ' phiếu');
+    else { const code = String(it.scanId || '').slice(0, 8); if (code) parts.push(code); if (it.bienSoRaw) parts.push(it.bienSoRaw); }
+    parts.push(alTime((e && e.ts) || Date.now()));
+    return parts.filter(Boolean).join(' · ');
+  }
+
+  // Phiếu đã bị thao tác sau đổi kể từ bước này → danh sách mô tả xung đột
+  function histConflicts(e, dir) {
+    const out = [], list = dir < 0 ? HIST.undo : HIST.redo, i0 = list.indexOf(e);
+    (e.changes || []).forEach((c) => {
+      const want = dir < 0 ? c.after : c.before, cur = (R.items || []).find((x) => x.id === c.id);
+      if (!want || !cur || !diffItem(want, cur).length) return;
+      let by = null;
+      if (dir < 0) for (let j = i0 + 1; j < list.length && !by; j++) { if (list[j].changes.some((x) => x.id === c.id)) by = list[j]; }
+      out.push('phiếu ' + String(cur.scanId || '').slice(0, 8) + ' · ' + (cur.bienSoRaw || '') + (by ? ' — đã bị đổi bởi ' + histDesc(by) : ' — đã bị đổi'));
+    });
+    return out;
+  }
+  async function histConfirm(e, dir) {
+    const sheet = (e.changes || []).some((c) => c.rowBefore || c.rowAfter), conf = histConflicts(e, dir);
+    if (!sheet && !conf.length) return true;
+    let msg = (dir < 0 ? 'Hoàn tác: ' : 'Làm lại: ') + histDesc(e) + '\n';
+    if (sheet) msg += '\n• Bước này đã ghi lên Google Sheet: app sẽ GHI LẠI giá trị cũ vào các ô đó (đẩy ngầm qua hàng đợi đồng bộ).';
+    if (conf.length) msg += '\n• ' + conf.length + ' phiếu đã bị đổi sau bước này:\n' + conf.slice(0, 6).map((x) => '   – ' + x).join('\n') + '\n   OK = đặt về giá trị của bước này (ghi đè thay đổi mới). Huỷ = giữ nguyên.';
+    return window.confirm(msg);
+  }
+
+  // «Quay lại trạng thái trước mục này»: đảo mọi bước từ mục đó đến nay (mới → cũ), có danh sách xem trước
+  async function histRestoreTo(hid) {
+    const idx = HIST.undo.findIndex((x) => x.id === hid); if (idx < 0) return;
+    const list = HIST.undo.slice(idx).reverse();
+    const txt = list.slice(0, 15).map((x) => '• ' + histDesc(x)).join('\n') + (list.length > 15 ? '\n… và ' + (list.length - 15) + ' bước nữa' : '');
+    if (!window.confirm('Quay lại trạng thái TRƯỚC mục này sẽ đảo ' + list.length + ' thao tác (mới → cũ):\n' + txt + '\n\nTiếp tục?')) return;
+    for (let i = HIST.undo.length - 1; i >= idx; i--) { const x = HIST.undo[i]; if (!x) break; await stepHistory(-1, x.id, { noConfirm: true }); }
+  }
+  // «Sửa lại thành…»: hoàn tác mục, rồi thao tác kế tiếp của người dùng được ghi là SUA_LAI liên kết tới mục gốc (record() đọc HIST.linkNext)
+  async function histAmend(hid) {
+    const e = HIST.undo.find((x) => x.id === hid);
+    if (!e) { toast('Chỉ sửa lại được thao tác của phiên đang mở.', true); return; }
+    const c = e.changes[0] || {}, itemId = c.id || (c.before && c.before.id);
+    await stepHistory(-1, hid);
+    if (HIST.redo.indexOf(e) < 0) return;
+    HIST.linkNext = hid;
+    setTimeout(() => { if (HIST.linkNext === hid) HIST.linkNext = null; }, 300000);
+    if (itemId) { try { await goToItem(itemId, true); } catch (_) { /* bỏ qua */ } }
+    toast('Đã hoàn tác mục này. Hãy chọn lại xe đích / trạng thái / trường: thao tác kế tiếp sẽ được ghi là «Sửa lại» và liên kết tới mục gốc.');
+  }
+
+  function showUndoBar(text, label, fn) {
+    let b = document.getElementById('rvUndoBar');
+    if (!b) {
+      b = document.createElement('div'); b.id = 'rvUndoBar';
+      b.style.cssText = 'position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:100001;background:#0f172a;color:#fff;border-radius:8px;padding:8px 12px;font-size:13px;display:none;gap:10px;align-items:center;box-shadow:0 4px 18px rgba(0,0,0,.35);max-width:92vw';
+      document.body.appendChild(b);
+    }
+    clearTimeout(showUndoBar._t);
+    b.innerHTML = '';
+    const sp = document.createElement('span'); sp.textContent = text;
+    const bt = document.createElement('button'); bt.type = 'button'; bt.className = 'btn btn-secondary btn-sm'; bt.textContent = label;
+    const x = document.createElement('button'); x.type = 'button'; x.className = 'btn btn-ghost btn-sm'; x.textContent = '✕'; x.title = 'Ẩn';
+    const hide = () => { b.style.display = 'none'; };
+    bt.addEventListener('click', () => { hide(); try { Promise.resolve(fn()).catch(() => {}); } catch (_) { /* bỏ qua */ } });
+    x.addEventListener('click', hide);
+    b.appendChild(sp); b.appendChild(bt); b.appendChild(x); b.style.display = 'flex';
+    showUndoBar._t = setTimeout(hide, Math.max(2, Number(ALCFG.toastSeconds) || 8) * 1000);
+  }
+
+  // Hộp xác nhận: bước 1 nút mặc định (có focus) là Huỷ; needType = thêm bước 2 gõ GHI
+  function gateDialog(title, bodyHtml, needType) {
+    return new Promise((resolve) => {
+      const ov = document.createElement('div');
+      ov.style.cssText = 'position:fixed;inset:0;z-index:100002;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:16px';
+      ov.innerHTML = '<div style="background:#fff;color:#111;max-width:580px;width:100%;border-radius:10px;padding:16px;font-size:14px;line-height:1.5;max-height:85vh;overflow:auto;box-shadow:0 8px 30px rgba(0,0,0,.4)">' +
+        '<div style="font-weight:700;margin-bottom:8px;color:' + (needType ? '#b91c1c' : '#111') + '">' + title + '</div><div class="rvg-body">' + bodyHtml + '</div>' +
+        '<div class="rvg-act" style="display:flex;gap:8px;margin-top:12px;justify-content:flex-end"></div></div>';
+      document.body.appendChild(ov);
+      const act = ov.querySelector('.rvg-act'), body = ov.querySelector('.rvg-body');
+      const done = (v) => { document.removeEventListener('keydown', onKey, true); ov.remove(); resolve(v); };
+      const onKey = (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); done(false); } };
+      document.addEventListener('keydown', onKey, true);
+      const btn = (label, cls, fn) => { const b = document.createElement('button'); b.type = 'button'; b.className = 'btn ' + cls + ' btn-sm'; b.textContent = label; b.addEventListener('click', fn); act.appendChild(b); return b; };
+      const step2 = () => {
+        body.innerHTML = '<div>Bước 2/2: để chắc chắn, gõ GHI rồi bấm «Xác nhận».</div><input type="text" class="rv-edit rvg-in" style="margin-top:6px;width:120px" autocomplete="off">';
+        act.innerHTML = '';
+        const cancel = btn('Huỷ', 'btn-primary', () => done(false));
+        const okb = btn('Xác nhận', 'btn-secondary', () => done(true)); okb.disabled = true;
+        const inp = body.querySelector('.rvg-in');
+        inp.addEventListener('input', () => { okb.disabled = inp.value.trim().toUpperCase() !== 'GHI'; });
+        cancel.focus();
+      };
+      const cancel1 = btn('Huỷ', 'btn-primary', () => done(false));
+      btn(needType ? 'Tiếp tục…' : 'Áp dụng', 'btn-secondary', needType ? step2 : () => done(true));
+      cancel1.focus();
+    });
+  }
+
+  // Chặn TRƯỚC khi áp dụng / gán / ghi phiếu lạ: biển trên phiếu ≠ biển xe đích → hộp 2 bước; từ bulkConfirmMin phiếu → bắt buộc xác nhận kèm danh sách
+  async function plateGate(vs) {
+    const PG = window.PlateGuard;
+    if (!PG || !vs || !vs.length) return true;
+    const bad = [];
+    vs.forEach((v) => {
+      if (!v || !v.found || !v.row) return;
+      const g = PG.guardApply(ticketInfoOf(v.it), v.row.bienSo, {});
+      if (g.needConfirm) bad.push({ it: v.it, row: v.row, ticketPlate: ticketInfoOf(v.it).plate });
+    });
+    const bulk = vs.length >= (Number(ALCFG.bulkConfirmMin) || 5);
+    if (!bad.length && !bulk) return true;
+    const cars = (bad.length && bad.length <= 5) ? carsOf() : null;
+    const lines = [];
+    bad.slice(0, 8).forEach((b) => {
+      const sd = b.it.scanData || {};
+      let s = '<b>Biển trên phiếu: ' + escapeHtml(b.ticketPlate) + ' ≠ biển xe: ' + escapeHtml(b.row.bienSo) + '</b> · phiếu ' + escapeHtml(String(b.it.scanId || '').slice(0, 8));
+      if (cars) {
+        const sg = PG.suggestCars({ plate: b.ticketPlate, plateConf: ticketInfoOf(b.it).plateConf, vin: sd.soKhung, engine: sd.soMay, owner: sd.tenDKX || sd.chuXe || sd.chuPhieu }, cars).filter((x) => String(x.plate) !== String(b.row.bienSo))[0];
+        s += sg ? ' — xe đề xuất: <b>' + escapeHtml(sg.plate) + '</b> (' + escapeHtml(sg.reasons.join(', ')) + ')' : ' — chưa có xe này trong Sheet: có thể dùng «Ghi phiếu lạ (AL–AP)»';
+      }
+      lines.push('<li>' + s + '</li>');
+    });
+    let html = '';
+    if (bad.length) html += '<div>' + bad.length + ' phiếu có biển ghi trên phiếu KHÁC biển xe đích. Trùng tên chủ không đủ để gán: một người có thể có nhiều xe.</div><ul style="margin:6px 0 0 18px">' + lines.join('') + '</ul>';
+    if (bulk) {
+      html += '<div style="margin-top:8px">Áp dụng cho <b>' + vs.length + '</b> phiếu:</div><ul style="margin:4px 0 0 18px">' +
+        vs.slice(0, 12).map((v) => '<li>' + escapeHtml((v.row && v.row.bienSo) || v.it.bienSoRaw || '(chưa có biển)') + ' · phiếu ' + escapeHtml(String(v.it.scanId || '').slice(0, 8)) + '</li>').join('') + (vs.length > 12 ? '<li>… và ' + (vs.length - 12) + ' phiếu nữa</li>' : '') + '</ul>';
+    }
+    return gateDialog(bad.length ? '⚠ Biển trên phiếu khác biển xe đích' : 'Xác nhận áp dụng hàng loạt', html, bad.length > 0);
+  }
+
+  // Chỉ đọc: liệt kê phiếu có biển trên phiếu ≠ biển xe đã gán (cho Lịch sử → «Quét biển phiếu ≠ biển xe»)
+  function plateMismatchScan() {
+    const PG = window.PlateGuard; if (!PG) return [];
+    const tickets = [], by = new Map();
+    (R.items || []).forEach((it) => {
+      const row = it.bienSo ? (dsIndex().get(it.bienSo) || [])[0] : null; if (!row) return;
+      const ti = ticketInfoOf(it);
+      tickets.push({ id: it.id, fileName: it.sheetLabel, plate: ti.plate, plateConf: ti.plateConf, carPlate: row.bienSo }); by.set(it.id, it);
+    });
+    return PG.scanMismatches(tickets).map((m) => ({ id: m.id, scanId: String((by.get(m.id) || {}).scanId || '').slice(0, 8), message: m.message }));
+  }
+
+  // «Tách phiếu khỏi xe này» / «Chuyển sang xe khác»: dùng lại onEditPlate (đã lo recomputeLink, lịch sử, cờ nhiều phiếu của xe cũ)
+  async function plateMoveAct(act, it) {
+    const PG = window.PlateGuard, n1 = (s) => String(s || '').toUpperCase().replace(/[^0-9A-Z]/g, '');
+    if (act === 'plate-split') {
+      const p = String(window.prompt('Tách phiếu khỏi xe ' + (it.bienSoRaw || '') + '.\nNhập biển số GHI TRÊN PHIẾU này (phiếu thành phiếu của biển đó, hoặc phiếu lạ nếu Sheet chưa có):', '') || '').trim();
+      if (!p) return;
+      if (n1(p) === n1(it.bienSo)) { toast('Biển nhập trùng biển xe hiện tại, không có gì để tách.', true); return; }
+      await onEditPlate(it, p);
+      toast('Đã tách phiếu sang biển ' + p + '. Mở «Lịch sử» để hoàn tác nếu nhầm.');
+      return;
+    }
+    const sd = it.scanData || {}, ti = ticketInfoOf(it);
+    const sg = PG ? PG.suggestCars({ plate: ti.plate, plateConf: ti.plateConf, vin: sd.soKhung, engine: sd.soMay, owner: sd.tenDKX || sd.chuXe || sd.chuPhieu }, carsOf()).filter((x) => n1(x.plate) !== n1(it.bienSo)).slice(0, 5) : [];
+    const msg = 'Chuyển phiếu sang xe khác.\n' + (sg.length ? 'Gợi ý (điểm cao → thấp):\n' + sg.map((x, i) => (i + 1) + '. ' + x.plate + ' — ' + x.reasons.join(', ')).join('\n') + '\n' : 'Không thấy xe gợi ý trong Sheet.\n') +
+      'Nhập biển số xe đích (để trống = huỷ). Chưa có trong Sheet: phiếu thành phiếu lạ, rồi bấm «Ghi phiếu lạ (AL–AP)».';
+    const p = String(window.prompt(msg, sg[0] ? sg[0].plate : '') || '').trim();
+    if (!p) return;
+    if (n1(p) === n1(it.bienSo)) { toast('Xe đích trùng xe hiện tại.', true); return; }
+    await onEditPlate(it, p);
+    toast('Đã chuyển phiếu sang biển ' + p + '. Mở «Lịch sử» để hoàn tác nếu nhầm.');
+  }
+
+  function ensureHistUi() {
+    alStore();
+    if (document.getElementById('rvHistWrap')) return;
+    const r = $('#rvRedo'); if (!r || !r.parentNode) return;
+    const w = document.createElement('span'); w.id = 'rvHistWrap';
+    w.style.cssText = 'display:inline-flex;flex-direction:column;vertical-align:top;gap:2px;margin-left:6px;max-width:460px';
+    const row = document.createElement('span'); row.style.cssText = 'display:inline-flex;flex-wrap:wrap;gap:4px;align-items:center';
+    row.innerHTML = '<button type="button" class="btn btn-ghost btn-sm" id="rvHistBtn" title="Lịch sử thao tác (Alt+H)">🕘 Lịch sử <span id="rvHistBadge" style="display:none;background:#dc2626;color:#fff;border-radius:8px;padding:0 5px;font-size:11px"></span></button>' +
+      '<button type="button" class="btn btn-ghost btn-sm" id="rvHistMine" title="Mở Lịch sử đã lọc: chỉ của tôi, 30 phút qua">Thao tác gần đây của tôi</button>' +
+      '<label class="chk-inline" title="Mặc định Quay lại chỉ đảo thao tác của bạn; bật để đảo cả bước của AI kiểm / quy tắc tự động"><input type="checkbox" id="rvHistAi"> Quay lại cả bước của AI</label>';
+    const info = document.createElement('span'); info.id = 'rvHistInfo'; info.className = 'hint'; info.style.cssText = 'font-size:11px;line-height:1.3';
+    w.appendChild(row); w.appendChild(info);
+    r.insertAdjacentElement('afterend', w);
+    row.addEventListener('click', (ev) => {
+      const b = ev.target.closest('button'); if (!b) return;
+      const H = window.ScanHistoryUI; if (!H) { toast('Chưa nạp scan-history-ui.js.', true); return; }
+      if (b.id === 'rvHistBtn') H.toggle(); else if (b.id === 'rvHistMine') H.openMine();
+    });
+    row.querySelector('#rvHistAi').addEventListener('change', (ev) => { HIST.aiBack = !!ev.target.checked; updateHistoryButtons(); });
+  }
+
+  const HISTORY_API = {
+    log: alStore, save: alSave, me: () => prefs.assignee || '',
+    has: (id) => HIST.undo.some((x) => x.id === id),
+    undoById: (id) => stepHistory(-1, id),
+    restoreTo: (id) => histRestoreTo(id),
+    amend: (id) => histAmend(id),
+    // Dựng bản ghi «ước lượng» cho thao tác cũ chưa có nhật ký (chỉ đọc dữ liệu có sẵn)
+    estimate: () => {
+      const HE = window.HistoryEstimate, st = alStore();
+      if (!HE || !st) return { added: 0, skipped: 0 };
+      const r = HE.estimateRecords(R.items || [], { store: st, PG: window.PlateGuard });
+      r.records.forEach((x) => window.ActionLog.append(st, x));
+      if (r.records.length) alSave();
+      return { added: r.records.length, skipped: r.skipped };
+    }
+  };
+  /*AL:HIST-END*/
+
   function updateHistoryButtons() {
     const u = $('#rvUndo'), r = $('#rvRedo'); if (!u || !r) return;
-    const lu = HIST.undo[HIST.undo.length - 1], lr = HIST.redo[HIST.redo.length - 1];
+    ensureHistUi();
+    const iu = histPick(HIST.undo), ir = histPick(HIST.redo);
+    const lu = iu >= 0 ? HIST.undo[iu] : null, lr = ir >= 0 ? HIST.redo[ir] : null;
     u.disabled = R.busy || !lu; r.disabled = R.busy || !lr;
-    u.title = lu ? 'Hoàn tác: ' + lu.label : 'Chưa có bước nào để quay lại';
-    r.title = lr ? 'Làm lại: ' + lr.label : 'Chưa có bước nào để tới';
+    u.title = lu ? 'Hoàn tác: ' + histDesc(lu) : 'Chưa có bước nào của bạn để quay lại';
+    r.title = lr ? 'Làm lại: ' + histDesc(lr) : 'Chưa có bước nào để tới';
+    const info = document.getElementById('rvHistInfo');
+    if (info) info.textContent = (lu ? '↶ Sắp hoàn tác: ' + histDesc(lu) : '↶ Không có bước để quay lại') + (lr ? '  ·  ↷ Sắp làm lại: ' + histDesc(lr) : '');
+    const badge = document.getElementById('rvHistBadge');
+    if (badge) { const n = (ALOG && window.ActionLog) ? window.ActionLog.pendingQueue(ALOG).length : 0; badge.textContent = n ? String(n) : ''; badge.style.display = n ? '' : 'none'; }
   }
-  function record(label, changes) {
+  function record(label, changes, meta) {   // meta = { source, type } — scan-recheck.js luôn truyền source 'AI_KIEM'
     const real = changes.filter(c => JSON.stringify(c.before) !== JSON.stringify(c.after) || (c.rowBefore && JSON.stringify(c.rowBefore) !== JSON.stringify(c.rowAfter)));
     if (!real.length) return;
-    HIST.undo.push({ label, changes: real }); if (HIST.undo.length > HIST.max) HIST.undo.shift();
-    HIST.redo.length = 0; updateHistoryButtons();
+    const source = (meta && meta.source) || 'NGUOI_DUNG';
+    const e = { id: 'h' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ts: Date.now(), label, changes: real, source, actor: prefs.assignee || '', type: (meta && meta.type) || '', linkedTo: null };
+    if (HIST.linkNext) { e.linkedTo = HIST.linkNext; e.type = 'SUA_LAI'; HIST.linkNext = null; }
+    HIST.undo.push(e);
+    if (HIST.undo.length > HIST.max) { const k = HIST.undo.findIndex(x => isAutoSrc(x.source)); HIST.undo.splice(k >= 0 ? k : 0, 1); }   // đầy thì bỏ bước AI trước, không đẩy bước người dùng ra
+    if (!isAutoSrc(source)) HIST.redo.length = 0;   // bước AI nền KHÔNG được xoá «Tới bước sau» của người dùng
+    logPush(e); updateHistoryButtons();
+    if (!isAutoSrc(source) && prefs.quick && /^(Áp dụng|«Phiếu đúng»|«Sheet đúng»|«Dữ liệu từ phiếu scan đúng»|«Google Sheet đúng»)/.test(label)) showUndoBar('Đã áp dụng: ' + histDesc(e), 'Hoàn tác', () => stepHistory(-1, e.id));
   }
   // Chạy 1 thao tác sửa mục và ghi thành 1 bước lịch sử
   async function track(it, label, fn) { const before = clone(it); await fn(); record(label, [{ id: it.id, before, after: clone(it) }]); }
-  async function stepHistory(dir) {          // dir = -1: quay lại · +1: tới
+  async function stepHistory(dir, pickId, opts) {          // dir = -1: quay lại · +1: tới · pickId: hoàn tác đúng mục này
     if (R.busy) return;
+    opts = opts || {};
     const from = dir < 0 ? HIST.undo : HIST.redo, to = dir < 0 ? HIST.redo : HIST.undo;
-    const e = from.pop(); if (!e) return;
+    const idx = pickId ? from.findIndex(x => x.id === pickId) : histPick(from);
+    if (idx < 0) return;
+    const e = from[idx];
+    if (!opts.noConfirm && !(await histConfirm(e, dir))) return;
+    from.splice(idx, 1);
     R.busy = true; updateHistoryButtons();
     try {
       for (const c of e.changes) {
         const item = dir < 0 ? c.before : c.after, other = dir < 0 ? c.after : c.before, rowState = dir < 0 ? c.rowBefore : c.rowAfter;
-        if (rowState && c.rowId) { const row = findRow(c.rowId); if (row) await updateSingleRowFields(row, rowState); }
+        if (rowState && c.rowId) {
+          const row = findRow(c.rowId), api = window.SyncQueueAPI;
+          if (row) {
+            // giá trị còn CHỜ GỬI bị đảo thì huỷ khỏi hàng đợi; đã gửi rồi thì ghi lại giá trị đích lên Sheet
+            const write = () => updateSingleRowFields(row, rowState);
+            if (api && api.cancelByRow && window.SyncJournal) await api.cancelByRow(c.rowId, window.SyncJournal.revertPairs(dir < 0 ? c.rowAfter : c.rowBefore, rowState), write);
+            else await write();
+          }
+        }
         // before/after = null khi bước đó là «thêm phiếu thiếu» (before null) hoặc «xóa phiếu thừa» (after null)
         // Hoàn tác / làm lại là MỘT LẦN SỬA MỚI: đóng dấu updatedAt = bây giờ, nếu không bản cũ sẽ thua bản đã đẩy lên Drive và bị máy khác đè lại
         if (item) { const ci = clone(item); ci.updatedAt = Date.now(); await DB.dbPut(ST_ITEMS, ci); }
@@ -3246,15 +3595,19 @@ const ScanReview = (() => {
         if (c.after) await recomputeLink(c.after.bienSo);
       }
       to.push(e);
-    } catch (err) { from.push(e); toast('Không hoàn tác được: ' + (err.message || err), true); }
+      logPush({ id: 'u' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), ts: Date.now(), source: 'NGUOI_DUNG', actor: prefs.assignee || '',
+        label: (dir < 0 ? 'Hoàn tác: ' : 'Làm lại: ') + e.label, type: dir < 0 ? 'HOAN_TAC' : 'LAM_LAI',
+        changes: dir < 0 ? e.changes.map(c => ({ id: c.id, before: c.after, after: c.before, rowId: c.rowId, rowBefore: c.rowAfter, rowAfter: c.rowBefore })) : e.changes });
+    } catch (err) { from.splice(idx, 0, e); toast('Không hoàn tác được: ' + (err.message || err), true); }
     finally { R.busy = false; }
     R.items = (await DB.dbGetAll(ST_ITEMS)).map(normItem);
     renderReview(); refreshMainTable(); updateHistoryButtons();
-    toast((dir < 0 ? '↶ Đã quay lại bước: ' : '↷ Đã làm lại bước: ') + e.label);
+    showUndoBar((dir < 0 ? '↶ Đã quay lại bước: ' : '↷ Đã làm lại bước: ') + histDesc(e), dir < 0 ? 'Làm lại' : 'Quay lại', () => stepHistory(-dir, e.id, { noConfirm: true }));
   }
 
   // pre (tùy chọn) = { [itemId]: bản chụp mục TRƯỚC thao tác chọn nguồn } để gộp "chọn + áp dụng" thành 1 bước lịch sử
   async function applyViews(vs, label, onlyKeys, pre, opts) {
+    if (!(opts && (opts.guarded || opts.aiTag || opts.auto)) && !(await plateGate(vs))) return;   // «Áp dụng xe này», áp dụng hàng loạt, áp dụng riêng trường
     R.busy = true; renderFooter(); updateHistoryButtons();
     let ok = 0, writes = 0, orphanRes = null;
     const orphans = vs.filter(v => !v.found);
@@ -3275,7 +3628,8 @@ const ScanReview = (() => {
         orphans.forEach((v, i) => changes.push({ id: v.it.id, before: olds[i], after: clone(v.it) }));
       }
     } finally { R.busy = false; }
-    record(onlyKeys ? 'Áp dụng riêng 1 trường' : (vs.length === 1 ? 'Áp dụng xe ' + (vs[0].it.bienSoRaw || '') : `Áp dụng ${vs.length} mục`), changes);
+    record(onlyKeys ? 'Áp dụng riêng 1 trường' : (vs.length === 1 ? 'Áp dụng xe ' + (vs[0].it.bienSoRaw || '') : `Áp dụng ${vs.length} mục`), changes,
+      { source: (opts && opts.auto) ? 'QUY_TAC_TU_DONG' : ((opts && opts.aiTag) ? AI_SRC : (vs.length > 1 ? 'HANG_LOAT' : 'NGUOI_DUNG')) });
     R.items = (await DB.dbGetAll(ST_ITEMS)).map(normItem);
     // Thông báo TRUNG THỰC: phiếu lạ ghi lỗi / chưa ghi thì báo ĐỎ, không nói «đã áp dụng»
     const parts = [];
@@ -3351,9 +3705,12 @@ const ScanReview = (() => {
   // Chạy thao tác chọn nguồn rồi (nếu bật «Xác nhận nhanh») áp dụng luôn; cả hai gộp thành 1 bước lịch sử.
   async function mutateThenMaybeApply(it, label, onlyKeys, fn, force) {   // force = true: ghi NGAY dù ô «áp dụng ngay» đang tắt
     const before = clone(it);
+    const direct = (force || prefs.quick) && isWriteConnectedOrLocal();
+    // Chặn TRƯỚC khi đổi/lưu bất cứ thứ gì (gán phiếu, cờ «Đã kiểm với ảnh», lựa chọn «Cả xe», khoá): biển phiếu ≠ biển xe thì phải qua hộp 2 bước
+    if (direct && !(await plateGate([computeView(it)]))) { rerenderCard(it); return; }
     await fn();
     it.dirty = true; await saveItem(it);
-    if ((force || prefs.quick) && isWriteConnectedOrLocal()) await applyViews([computeView(it)], 'Đang áp dụng', onlyKeys, { [it.id]: before });
+    if (direct) await applyViews([computeView(it)], 'Đang áp dụng', onlyKeys, { [it.id]: before }, { guarded: true });
     else { record(label, [{ id: it.id, before, after: clone(it) }]); rerenderCard(it); }
   }
 
@@ -4282,6 +4639,7 @@ const ScanReview = (() => {
       else if (act === 'quick-sign') await quickSign(it);
       else if (act === 'pick-plate') await onEditPlate(it, b.dataset.plate);
       else if (['dec-accept', 'dec-pick', 'dec-orphan', 'dec-skip', 'dec-refit'].includes(act)) await decAct(act, b, it);   /*NP:P7-5*/
+            else if (act === 'plate-split' || act === 'plate-move') await plateMoveAct(act, it);   /*AL:P5*/
       else if (act === 'add-status') {
         const added = addStatus(scanValue(it, 'trangThaiXe'));
         if (added) { toast(`Đã thêm «${added}» vào danh sách Trạng thái xe.`); refreshMainTable(); }
@@ -4920,6 +5278,7 @@ const ScanReview = (() => {
   return { backfillChecker, reloadPrefs, open, openForPlate, openViewer, linkMap, computeView, createItemsForScan, backfillItems, purgeScanLocal, afterRemoteMerge, rescanMerge,
     // Mở thêm cho scan-recheck.js dùng (trước đây thiếu → scan-recheck không chạy được):
     applyFoundItem, applyViews, saveItem, normItem, goToItem, setFocus, renderReview, record, clone, markFieldsChecked,
+    history: HISTORY_API, plateMismatchScan,
     // Cho scan-recheck.js: hoàn tác được cả cột Sheet, gỡ dấu AI cũ, khóa trường, nạp lại danh sách mục sau khi AI ghi ngầm
     rowSnap, stripAiTag, lockUser, orphanSig,
     // #3 phiếu lạ: scan-recheck.js gọi trực tiếp (trước đây thiếu → kiểm biển gần giống bị bỏ qua, ghi phiếu lạ báo lỗi)
