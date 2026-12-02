@@ -893,8 +893,14 @@ const ScanReview = (() => {
     const code = String(d.statusCode || d.tinhTrangCode || '').trim();
     if (!goc && (!code || code === 'khong_ro' || code === 'khong_xac_dinh')) return '';
     const r = mapStatusToOption(goc, code, statusList());
-    if (r && r.option) return r.option;
-    if (goc) return goc;                    // chữ lạ (vd «Không tham gia đào tạo»): GIỮ NGUYÊN VĂN → vào luồng «trạng thái lạ»
+    const SN = window.StatusNorm;
+    if (r && r.option && (!SN || SN.isStandardLabel(r.option))) return r.option;
+    if (SN) {   // luôn trả NHÃN NHÓM ngắn; chữ lạ/mơ hồ → «Chưa rõ / Khác» (nguyên văn còn ở scanData.tinhTrangGoc, vào hàng chờ duyệt)
+      const n = SN.normalizeStatus(goc, { code, checkMark: d.checkMark });
+      if (n.standard && !n.ambiguous) return n.label;
+      return SN.DEFAULT_CONFIG.otherLabel;
+    }
+    if (goc) return goc;
     return STATUS_BY_CODE[code] || '';
   }
   const isUnknownStatus = (v) => !!String(v || '').trim() && !matchStatus(v);
@@ -1187,7 +1193,8 @@ const ScanReview = (() => {
       else { it.applied[k] = true; delete it.sheetOk[k]; if (!f.spec.meta) fromScan.push(k); }
     }
     // Trạng thái xe mới (chưa có trong danh sách) được ghi vào Sheet -> bổ sung luôn vào danh sách chọn ở trang chủ
-    if (toWrite.trangThaiXe) toWrite.trangThaiXe = addStatus(toWrite.trangThaiXe) || toWrite.trangThaiXe;
+    // Trạng thái ghi lên Sheet CHỈ là nhãn nhóm chuẩn; phần chữ dài còn lại đã nằm ở Ghi chú (extractNotes). Không tạo nhóm mới ngầm.
+    if (toWrite.trangThaiXe && window.StatusNorm) { const _n = window.StatusNorm.normalizeStatus(toWrite.trangThaiXe); if (_n.standard && !_n.ambiguous) toWrite.trangThaiXe = _n.label; }
     // DẤU NGUỒN: chỉ nối vào Ghi chú (không làm bẩn CCCD/SĐT/Chủ xe) khi thật sự có trường lấy từ phiếu
     if (prefs.tag && fromScan.length) toWrite.ghiChu = withSourceTag(('ghiChu' in toWrite) ? toWrite.ghiChu : row.ghiChu, fromScan);
     // GIỮ DỮ LIỆU CŨ: trường lấy từ phiếu mà Sheet ĐANG CÓ giá trị khác -> ghi giá trị cũ vào Ghi chú (luôn bật, không phụ thuộc dấu 📷)
@@ -1268,7 +1275,7 @@ const ScanReview = (() => {
       if (tracked) fromScan.push(key);
     };
     const st = scanValue(it, 'trangThaiXe');
-    add('trangThaiXe', (!forSig && st && addStatus(st)) || st, true);                   // trạng thái mới → bổ sung luôn vào danh sách chọn ở trang chủ
+    add('trangThaiXe', st, true);                   // chỉ nhãn nhóm chuẩn; không tự thêm vào danh sách chọn
     const role = userMode(it) ? 'user' : (buyerMode(it) ? 'buyer' : '');                // Người sử dụng xe / Người mua (4 cột)
     if (role) PARTY_FIELDS.forEach(f => add(partyKey(role, f), scanValue(it, partyKey(role, f)), true));
     add('tinhTrangCamKet', scanValue(it, 'tinhTrangCamKet'), true);
@@ -2099,7 +2106,7 @@ const ScanReview = (() => {
     let list = null;
     if (key === 'nguoiKiemPhieu') list = assigneeList();
     else if (key === 'tinhTrangCamKet' && typeof COMMITMENT_OPTIONS !== 'undefined') list = COMMITMENT_OPTIONS.slice();
-    else if (key === 'trangThaiXe') list = statusList().slice();
+    else if (key === 'trangThaiXe') list = (window.StatusNorm ? window.StatusNorm.standardLabels() : statusList().slice());   // chỉ nhóm chuẩn
     if (!list) return null;
     if (cur && !list.includes(cur)) list.unshift(cur);
     return list;
@@ -2111,9 +2118,8 @@ const ScanReview = (() => {
     const list = optionsFor(key, val);
     if (list) {
       return `<select class="row-inline-select rv-edit" ${attrs}><option value="">${key === 'nguoiKiemPhieu' ? '— Chưa chọn —' : '— Chưa cập nhật —'}</option>` +
-        list.map(o => `<option value="${escapeHtml(o)}" ${o === val ? 'selected' : ''}>${escapeHtml(o)}</option>`).join('') +
-        (key === 'nguoiKiemPhieu' ? `<option value="${ADD_NEW}">+ Thêm người mới...</option>` : '') +
-        (key === 'trangThaiXe' ? `<option value="${ADD_STATUS}">+ Thêm Trạng thái mới...</option>` : '') + '</select>';
+        list.map(o => `<option value="${escapeHtml(o)}" ${o === val ? 'selected' : ''}>${escapeHtml(key === 'trangThaiXe' && window.StatusNorm && !window.StatusNorm.isStandardLabel(o) ? 'Giữ nguyên văn cũ (chưa chuẩn hoá): ' + String(o).slice(0, 40) : o)}</option>`).join('') +
+        (key === 'nguoiKiemPhieu' ? `<option value="${ADD_NEW}">+ Thêm người mới...</option>` : '') + '</select>';
     }
     if (key === 'ghiChu') return `<textarea class="rv-edit" rows="2" ${attrs}>${escapeHtml(val)}</textarea>`;
     return `<input type="text" class="rv-edit" ${attrs} value="${escapeHtml(val)}">`;
@@ -2166,7 +2172,8 @@ const ScanReview = (() => {
     let scanExtra = '';
     if (key === 'trangThaiXe') {
       const goc = it.scanData.tinhTrangGoc || it.scanData.tinhTrangLabel;
-      if (goc && it.scanData.tinhTrangCode !== 'khong_ro') scanExtra += `<div class="hint">Phiếu ghi: “${escapeHtml(goc)}”</div>`;
+      if (goc && it.scanData.tinhTrangCode !== 'khong_ro') scanExtra += `<details class="hint"><summary>Nội dung AI đọc được (tham khảo, không ghi lên Sheet)</summary>${escapeHtml(goc)}</details>`;
+      if (window.StatusNorm) { const _n = window.StatusNorm.normalizeStatus(it.scanData.tinhTrangGoc || it.scanData.statusRaw, { code: it.scanData.statusCode || it.scanData.tinhTrangCode, checkMark: it.scanData.checkMark }); if (_n.confidence < 0.9) scanExtra += `<div class="hint" title="${escapeHtml(_n.reason)}">⚠ Tin cậy ${Math.round(_n.confidence * 100)}% — ${escapeHtml(_n.reason)}</div>`; }
       if (isUnknownStatus(f.scanVal)) scanExtra += `<button type="button" class="btn btn-secondary btn-sm" data-act="add-status" data-id="${id}" data-field="${key}" title="Thêm vào danh sách Trạng thái xe ở trang chủ">➕ Thêm «${escapeHtml(f.scanVal)}» vào danh sách Trạng thái xe</button>`;
     }
     if (orphan) dec = `<span class="hint">${f.spec.meta ? 'Ghi kèm khi lưu phiếu lạ.' : 'Xe chưa có trong DS — sẽ ghi vào hàng mới: cột «Phiếu lạ» (AL–AP) + các cột liên quan khi cập nhật.'}</span>${btns}`;
@@ -4641,8 +4648,7 @@ const ScanReview = (() => {
       else if (['dec-accept', 'dec-pick', 'dec-orphan', 'dec-skip', 'dec-refit'].includes(act)) await decAct(act, b, it);   /*NP:P7-5*/
             else if (act === 'plate-split' || act === 'plate-move') await plateMoveAct(act, it);   /*AL:P5*/
       else if (act === 'add-status') {
-        const added = addStatus(scanValue(it, 'trangThaiXe'));
-        if (added) { toast(`Đã thêm «${added}» vào danh sách Trạng thái xe.`); refreshMainTable(); }
+        toast('Muốn thêm nhóm mới: dùng nút «Thêm nhóm trạng thái» (có xác nhận, hiện số dòng bị ảnh hưởng).');
         rerenderCard(it);
       }
       else if (act === 'orphan-apply' || act === 'orphan-skip') {

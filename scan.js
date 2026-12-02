@@ -687,6 +687,7 @@ const ScanApp = (() => {
             loaiXe: { type: S },
             tinhTrang: { type: S, enum: TINH_TRANG },
             tinhTrangGhiTrenPhieu: { type: S },
+            tinhTrangChacChan: { type: 'BOOLEAN' },
             ghiChu: { type: S },
             tenDKX: { type: S },
             nguoiMuaSuDung: { type: S },
@@ -738,7 +739,7 @@ QUY TẮC:
    - tinhTrang: ${'chọn 1 giá trị: dang_hoat_dong | da_ban_chua_sang_ten | ban_khong_ro_nguoi_su_dung | mat_cap | het_nien_han | mua_chua_sang_ten | khac | khong_ro.'} ${'Căn cứ ô được tích/gạch hoặc chữ ghi tay cạnh xe đó.'}
    ${'PHÂN BIỆT RẤT QUAN TRỌNG: "Đã bán không rõ người sử dụng" (kể cả viết tắt: K0 rõ / khg rõ / ko rõ / xo rõ / kh0 rõ / không gì rõ) LUÔN chọn ban_khong_ro_nguoi_su_dung; "Đã bán chưa sang tên" CHỈ khi phiếu CÓ nêu tên người mua cụ thể hoặc đã giao xe cho ai đó có tên.'}
    - tinhTrangGhiTrenPhieu: chép nguyên văn dòng/ô tình trạng viết trên phiếu cho xe đó.
-   - ghiChu: ghi chú riêng của xe đó (nếu có).
+   ${'- ghiChu: ghi chú riêng của xe đó (nếu có), tối đa 120 ký tự, chỉ ý cần lưu ý. KHÔNG chép SĐT, CCCD, biển số, màu biển, loại xe, toạ độ, trang, checkMark, mã tinhTrang vào ghiChu hay statusRaw; không lặp lại tên trạng thái.'}
    - tenDKX: họ tên ghi ở ô «Tên trong ĐKX» của DÒNG XE đó (đây là CHỦ PHƯƠNG TIỆN thật sự). Dòng xe không ghi tên thì "" — TUYỆT ĐỐI không tự điền tên chủ hộ vào.
    - nguoiMuaSuDung: họ tên ghi ở dòng «Tên người mua / người sử dụng» ngay dưới của xe đó (người đang sử dụng / mua xe hiện tại). Không ghi thì "".
 3. chuHo: họ tên CHỦ PHIẾU / chủ hộ ở phần đầu phiếu (người khai). Người này có thể KHÔNG phải chủ xe — chủ xe của từng xe là tenDKX. Giữ nguyên dấu tiếng Việt. Nếu chủ phiếu là TỔ CHỨC (có «Tổ chức», «Mã số thuế», «Đại diện»): chuHo = TÊN TỔ CHỨC, cccd = MÃ SỐ THUẾ; họ tên/CCCD/SĐT/chức vụ người đại diện ghi vào ghiChuTay, KHÔNG làm chủ xe. /*NM:P3-2*/ Đồng thời đặt chuPhieuLoai = "to_chuc" và điền daiDien {ten, cccd, sdt, chucVu} (trường nào không có để ""); chủ phiếu là cá nhân thì chuPhieuLoai = "ca_nhan", daiDien để rỗng.
@@ -816,6 +817,12 @@ ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extra
       if (!v) return;
       if (v.tinhTrang === 'da_ban_chua_sang_ten' && _looksLikeBanKhongRoTextScan((v.tinhTrangGhiTrenPhieu || '') + ' ' + (v.ghiChu || ''))) v.tinhTrang = 'ban_khong_ro_nguoi_su_dung';
       if (v.ghiChu && tickOnly(v.ghiChu)) v.ghiChu = '';
+      // Làm sạch hậu kiểm bằng QUY TẮC (không tin AI tuyệt đối): ghi chú gọn, không siêu dữ liệu/trùng cột; bản AI gốc giữ ở tinhTrangGhiTrenPhieu (chỉ tham khảo, không ghi Sheet).
+      if (window.StatusNorm) {
+        const _sn = window.StatusNorm.normalizeStatus(v.tinhTrangGhiTrenPhieu || v.statusRaw, { code: v.tinhTrang, checkMark: v.checkMark });
+        v.statusConf = _sn.confidence; v.statusAmbiguous = _sn.ambiguous;
+        v.ghiChu = window.StatusNorm.extractNotes([v.ghiChu, v.tinhTrangGhiTrenPhieu, v.statusRaw].filter(Boolean).join('. '), { row: { loaiXe: v.loaiXe, bienSo: v.bienSo, soKhung: v.soKhung, soMay: v.soMay, chuXe: v.tenDKX, nguoiMua: v.nguoiMuaSuDung } }).text;
+      }
     });
     const TT2CODE = {
       dang_hoat_dong: 'con_su_dung', da_ban_chua_sang_ten: 'ban_chua_sang_ten', ban_khong_ro_nguoi_su_dung: 'ban_khong_ro',
@@ -967,6 +974,7 @@ ${extraN > 0 ? `12. Phiếu này có thêm ${extraN} MẶT PHỤ (MẶT 3${extra
       '- Biển số trùng ở nhiều STT vẫn trả riêng từng STT.',
       '- vungY0/X0/Y1/X1 = khung xe trên CHÍNH trang chứa xe (0–1000 so với ảnh trang đó). Trạng thái không khớp mục nào (vd Không tham gia đào tạo) → statusCode = khac, giữ nguyên văn ở statusRaw. Cột Ghi chú chỉ có dấu ✗/x → ghiChu rỗng.',
       '- tinhTrang (bắt buộc theo schema): dang_hoat_dong | da_ban_chua_sang_ten | ban_khong_ro_nguoi_su_dung | mat_cap | het_nien_han | mua_chua_sang_ten | khac | khong_ro. "Đã bán không rõ người sử dụng" (kể cả viết tắt NSD) = ban_khong_ro_nguoi_su_dung; không khớp mục nào = khac + chép NGUYÊN VĂN vào tinhTrangGhiTrenPhieu.',
+      '- ghiChu ≤ 120 ký tự, chỉ ý cần lưu ý; KHÔNG chép SĐT/CCCD/biển/màu biển/loại xe/toạ độ/trang/checkMark/mã tinhTrang vào ghiChu hay statusRaw. tinhTrangChacChan = true nếu ô được tích rõ.',
       '- tenDKX = tên ở ô «Tên trong ĐKX» của dòng xe; nguoiMuaSuDung = «Tên người mua / người sử dụng» của dòng xe. Không ghi thì "" (không tự điền tên chủ phiếu).',
       'Trả DUY NHẤT JSON đúng schema.'
     ];

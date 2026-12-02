@@ -134,13 +134,11 @@ const SORT_FIELDS = [
 // thái (ô chọn trên từng dòng ở bảng chính, bảng mini trong panel chi tiết...).
 // Mục "Cập nhật hàng loạt" và "Cập nhật cho riêng xe này" (đã có sẵn trong
 // index.html) giữ nguyên danh sách tĩnh của chúng để không phá vỡ giao diện cũ.
-const STATUS_OPTIONS = [
+// Danh sách CHUẨN lấy từ status-norm.js (nhóm chuẩn + «Chưa rõ / Khác»); không còn dựng từ các giá trị đã gặp.
+const STATUS_OPTIONS = (typeof StatusNorm !== 'undefined' ? StatusNorm.standardLabels() : [
   'Còn sử dụng', 'Bán không rõ người sử dụng', 'Đã bán phế liệu' , 'Hỏng, đang quản lý' , 'Đã liên hệ', 'Đã xác minh',
-  'Chưa liên hệ được', 'Cần xác minh thêm',
-  // Yêu cầu mới: bỏ "Đã ký cam kết" khỏi Trạng thái xe (đã chuyển thành lựa
-  // chọn riêng ở trường "Tình trạng cam kết" mới), thay bằng 2 trạng thái sau.
-  'Đã thực hiện thu hồi', 'Đã hoàn thành sang tên',
-];
+  'Chưa liên hệ được', 'Cần xác minh thêm', 'Đã thực hiện thu hồi', 'Đã hoàn thành sang tên',
+]);
 // Trạng thái được coi là "cần liên hệ lại" cho bộ lọc ở Yêu cầu #6.
 const RECONTACT_STATUS = 'Chưa liên hệ được';
 
@@ -152,6 +150,8 @@ function addStatusOption(name) {
   if (!clean) return null;
   const same = STATUS_OPTIONS.find(o => o.toLowerCase() === clean.toLowerCase());
   if (same) return same;                                   // đã có (không phân biệt hoa/thường) -> dùng lại bản chuẩn
+  // KHÔNG tạo nhóm mới ngầm: nhận ra được nhóm chuẩn thì trả nhãn chuẩn; còn lại trả null (thêm nhóm: nút «Thêm nhóm trạng thái»).
+  if (typeof StatusNorm !== 'undefined') { const n = StatusNorm.normalizeStatus(clean); return (n.standard && !n.ambiguous) ? n.label : null; }
   STATUS_OPTIONS.push(clean);
   try {
     const saved = JSON.parse(localStorage.getItem(CUSTOM_STATUS_KEY) || '[]');
@@ -160,7 +160,8 @@ function addStatusOption(name) {
   } catch (e) { /* không lưu được thì chỉ có hiệu lực trong phiên này */ }
   return clean;
 }
-try { JSON.parse(localStorage.getItem(CUSTOM_STATUS_KEY) || '[]').forEach(s => { if (!STATUS_OPTIONS.includes(s)) STATUS_OPTIONS.push(s); }); } catch (e) { /* bỏ qua */ }
+// Dọn biến thể cũ đã bị tự thêm: sao lưu sang khoá _backup rồi xoá, không nạp lại vào danh sách chọn.
+try { const _old = localStorage.getItem(CUSTOM_STATUS_KEY); if (_old) { localStorage.setItem(CUSTOM_STATUS_KEY + '_backup', _old); localStorage.removeItem(CUSTOM_STATUS_KEY); } } catch (e) { /* bỏ qua */ }
 
 const NOTES_KEY = 'vehicleNotesV1';
 const LAST_URL_KEY = 'vehicleLastSheetCsvUrl';
@@ -1247,6 +1248,7 @@ function rowChuyenDeValues(row) {
 }
 function rowValueInSet(row, key, set) {
   if (key === 'chuyenDe') return rowChuyenDeValues(row).some(v => set.has(v));   // chọn nhiều = HOẶC
+  if (key === 'trangThaiXe' && typeof StatusNorm !== 'undefined') { const g = StatusNorm.groupLabelOf(row.trangThaiXe); return (!!g && set.has(g)) || set.has(row.trangThaiXe); }   // lọc theo NHÓM chuẩn (vẫn khớp lựa chọn cũ đã nhớ)
   if (key === 'diaChi') return set.has(row.diaChi) || set.has(row.phuongXaMoi);
   if (key === 'nguoiThucHien') return set.has((row.nguoiThucHien || '').trim() || UNASSIGNED_FILTER_VALUE);
   return set.has(row[key]);
@@ -1330,6 +1332,8 @@ function collectOptions(field, data) {
     } else if (field === 'diaChi') {
       if (row.diaChi) set.add(row.diaChi);
       if (row.phuongXaMoi) set.add(row.phuongXaMoi);
+    } else if (field === 'trangThaiXe' && typeof StatusNorm !== 'undefined') {
+      const g = StatusNorm.groupLabelOf(row[field]); if (g) set.add(g);
     } else if (row[field]) {
       set.add(row[field]);
     }
@@ -1341,6 +1345,7 @@ function collectOptions(field, data) {
 // tuỳ chọn đặc biệt "Chưa có ai thực hiện" (giá trị thật là UNASSIGNED_FILTER_VALUE).
 function filterOptionLabel(field, value) {
   if (field === 'nguoiThucHien' && value === UNASSIGNED_FILTER_VALUE) return UNASSIGNED_FILTER_LABEL;
+  if (field === 'trangThaiXe' && typeof StatusNorm !== 'undefined') return value + ' (' + StatusNorm.groupCount(state.rawData, value) + ')';   // đếm số xe cạnh mỗi nhóm
   return value;
 }
 
@@ -5044,7 +5049,7 @@ window.AppDataSync = {
       if (c2) { saveConfirmedOwnerMap(owners); try { computeOwnerVehicleCounts(); } catch (e) { /* bỏ qua */ } }
       const list = loadAssigneeList(), addA = (d.assignees || []).filter(x => x && !list.includes(x));
       if (addA.length) saveAssigneeList([...list, ...addA]);
-      const addS = (d.statuses || []).filter(s => s && !STATUS_OPTIONS.some(o => o.toLowerCase() === String(s).toLowerCase()));
+      const addS = (d.statuses || []).filter(s => s && typeof StatusNorm !== 'undefined' && StatusNorm.isStandardLabel(s) && !STATUS_OPTIONS.some(o => o.toLowerCase() === String(s).toLowerCase()));   // chỉ nhận nhóm chuẩn từ máy khác
       if (addS.length) { addS.forEach(s => STATUS_OPTIONS.push(s)); try { const saved = JSON.parse(localStorage.getItem(CUSTOM_STATUS_KEY) || '[]'); localStorage.setItem(CUSTOM_STATUS_KEY, JSON.stringify([...new Set([...saved, ...addS])])); } catch (e) { /* bỏ qua */ } }
       const addP = (d.printed || []).filter(k => !state.printedMarks.has(k));
       if (addP.length) { addP.forEach(k => state.printedMarks.add(k)); savePrintedMarks(); }
